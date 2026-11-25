@@ -5,6 +5,8 @@ import { readResourceFile, renameResourceFile, resolveFilePath, getOutputDir } f
 import { output } from '../helpers/output.js';
 import { runCommand } from '../helpers/command-runner.js';
 import { assertSuccess, ZuoraWriteResponse } from '../helpers/zuora-response.js';
+import { waitForBillRun, listBillRunDocuments, type DocRef } from '../helpers/bill-run-documents.js';
+import { reasonText } from '../helpers/reason-text.js';
 import { resolveAndSync, getLastPulledPath } from '../helpers/dependency-graph.js';
 
 const RESOURCE = 'bill-run';
@@ -36,7 +38,8 @@ export function register(program: Command): void {
     .command('bill-run <name>')
     .description('Create a bill run in Zuora from a local file (WARNING: executes real billing)')
     .option('-f, --file <path>', `path to JSON file (defaults to ${getOutputDir()}/bill-runs/<name>.json)`)
-    .action((name: string, opts: { file?: string }) =>
+    .option('--no-wait', 'do not wait for the bill run to finish or list the documents it generated')
+    .action((name: string, opts: { file?: string; wait?: boolean }) =>
       runCommand(program, async () => {
         const body: unknown = opts.file
           ? JSON.parse(readFileSync(opts.file, 'utf-8')) as unknown
@@ -49,6 +52,27 @@ export function register(program: Command): void {
         assertSuccess(res, 'bill-run create');
         if (!opts.file) renameResourceFile(RESOURCE, name, res.id);
         output.success(`Bill run created. Zuora ID: ${res.id}`);
+        if (opts.wait === false) return;
+
+        const run = await waitForBillRun(res.id);
+        const status = String(run['status'] ?? '');
+        const number = String(run['billRunNumber'] ?? res.billRunNumber ?? res.id);
+        if (status === 'Error') {
+          const text = (run['errorMessage'] ?? run['message'] ?? run['errorCode']) as unknown;
+          throw new Error(`Bill run ${number} failed: ${text !== undefined ? reasonText(text) : reasonText(run)}`);
+        }
+        const docs = await listBillRunDocuments(res.id, number === res.id ? undefined : number);
+        const fmt = (label: string, d: DocRef[]) =>
+          `${d.length} ${label}(s)${d.length ? `: ${d.map((x) => x.number || x.id).join(', ')}` : ''}`;
+        if (!docs.invoices.length && !docs.creditMemos.length && !docs.debitMemos.length) {
+          const target = (body as { targetDate?: string } | null)?.targetDate ?? 'unspecified';
+          output.warn(`Bill run ${number} generated no documents (target date ${target})`);
+          return;
+        }
+        output.success(`Bill run ${number} (${status || 'unknown'}) generated:`);
+        output.success(fmt('invoice', docs.invoices));
+        output.success(fmt('credit memo', docs.creditMemos));
+        output.success(fmt('debit memo', docs.debitMemos));
       })()
     );
 

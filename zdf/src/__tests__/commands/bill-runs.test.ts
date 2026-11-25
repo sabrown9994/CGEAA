@@ -10,7 +10,7 @@ vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiP
 
 const mockWarn = vi.hoisted(() => vi.fn());
 vi.mock('../../helpers/output.js', () => ({
-  output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: mockWarn },
+  output: { success: mockSuccess, info: vi.fn(), error: vi.fn(), warn: mockWarn },
 }));
 
 const mockResolve = vi.hoisted(() => vi.fn());
@@ -24,6 +24,11 @@ vi.mock('../../helpers/dependency-graph.js', () => ({
   MAX_TRAVERSAL_NODES: 500,
   FETCH_ALL_ITEMS_MAX: 5000,
 }));
+
+const mockWait = vi.hoisted(() => vi.fn());
+const mockList = vi.hoisted(() => vi.fn());
+vi.mock('../../helpers/bill-run-documents.js', () => ({ waitForBillRun: mockWait, listBillRunDocuments: mockList }));
+const mockSuccess = vi.hoisted(() => vi.fn());
 
 const mockWrite = vi.hoisted(() => vi.fn());
 const mockRead = vi.hoisted(() => vi.fn());
@@ -64,7 +69,7 @@ describe('zdf create bill-run', () => {
   it('warns before executing billing, then posts to /v1/bill-runs and renames file to Zuora ID', async () => {
     mockRead.mockReturnValue({ accountId: 'acct-1', billRunType: 'AutoDetection' });
     mockPost.mockResolvedValue({ success: true, id: 'new-br-id' });
-    await makeProgram().parseAsync(['node', 'zdf', 'create', 'bill-run', 'my-bill-run']);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'bill-run', 'my-bill-run', '--no-wait']);
     expect(mockPost).toHaveBeenCalledWith('/v1/bill-runs', { accountId: 'acct-1', billRunType: 'AutoDetection' });
     expect(mockRename).toHaveBeenCalledWith('bill-run', 'my-bill-run', 'new-br-id');
     expect(mockWarn).toHaveBeenCalledTimes(1);
@@ -79,10 +84,53 @@ describe('zdf create bill-run', () => {
     mockPost.mockResolvedValue({ success: false, reasons: [{ code: 53100320, message: 'Invalid account' }] });
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
     await expect(
-      makeProgram().parseAsync(['node', 'zdf', 'create', 'bill-run', 'my-bill-run'])
+      makeProgram().parseAsync(['node', 'zdf', 'create', 'bill-run', 'my-bill-run', '--no-wait'])
     ).rejects.toThrow('exit');
     expect(mockRename).not.toHaveBeenCalled();
     exitSpy.mockRestore();
+  });
+});
+
+describe('zdf create bill-run (wait + report)', () => {
+  const run = (...extra: string[]) => makeProgram().parseAsync(['node', 'zdf', 'create', 'bill-run', 'n', ...extra]);
+  beforeEach(() => {
+    mockRead.mockReturnValue({ accountId: 'a', targetDate: '2026-01-31' });
+    mockPost.mockResolvedValue({ success: true, id: 'brid' });
+  });
+
+  it('--no-wait skips polling and listing', async () => {
+    await run('--no-wait');
+    expect(mockWait).not.toHaveBeenCalled();
+    expect(mockList).not.toHaveBeenCalled();
+    expect(mockSuccess).toHaveBeenCalledWith(expect.stringContaining('brid'));
+  });
+
+  it('waits and prints counts and numbers per type', async () => {
+    mockWait.mockResolvedValue({ status: 'Completed', billRunNumber: 'BR-9' });
+    mockList.mockResolvedValue({ invoices: [{ id: '1', number: 'INV1' }, { id: '2', number: 'INV2' }], creditMemos: [{ id: '3', number: 'CM1' }], debitMemos: [] });
+    await run();
+    expect(mockWait).toHaveBeenCalledWith('brid');
+    expect(mockList).toHaveBeenCalledWith('brid', 'BR-9');
+    const msgs = mockSuccess.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(msgs).toMatch(/2 invoice\(s\).*INV1.*INV2/);
+    expect(msgs).toMatch(/1 credit memo\(s\).*CM1/);
+    expect(msgs).toMatch(/0 debit memo\(s\)/);
+  });
+
+  it('warns with target date when no documents generated', async () => {
+    mockWait.mockResolvedValue({ status: 'Completed', billRunNumber: 'BR-9' });
+    mockList.mockResolvedValue({ invoices: [], creditMemos: [], debitMemos: [] });
+    await run();
+    expect(mockWarn).toHaveBeenCalledWith('Bill run BR-9 generated no documents (target date 2026-01-31)');
+  });
+
+  it('throws with the run error text when status is Error', async () => {
+    mockWait.mockResolvedValue({ status: 'Error', billRunNumber: 'BR-9', errorMessage: 'boom' });
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(run()).rejects.toThrow('exit');
+    expect(mockList).not.toHaveBeenCalled();
+    exitSpy.mockRestore(); errSpy.mockRestore();
   });
 });
 
