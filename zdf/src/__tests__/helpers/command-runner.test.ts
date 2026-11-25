@@ -29,10 +29,11 @@ const mockGetActiveEnv = vi.hoisted(() => vi.fn(() => ({ isProduction: false, na
 vi.mock('../../auth/config.js', () => ({ getActiveEnv: mockGetActiveEnv }));
 
 const mockWarn = vi.hoisted(() => vi.fn());
-vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: mockWarn } }));
+const mockInfo = vi.hoisted(() => vi.fn());
+vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: mockInfo, error: vi.fn(), warn: mockWarn } }));
 
 import { runCommand } from '../../helpers/command-runner.js';
-import { resetInvokedCommand } from '../../helpers/command-policy.js';
+import { resetInvokedCommand, setInvokedCommand } from '../../helpers/command-policy.js';
 
 function makeProgram(): Command {
   const p = new Command();
@@ -128,5 +129,22 @@ describe('runCommand zuora-version wiring', () => {
     expect(mockSetZuoraVersion).toHaveBeenLastCalledWith('330.0');
     await makeProgram().parseAsync(['node', 'zdf', 'run']);
     expect(mockSetZuoraVersion).toHaveBeenLastCalledWith(undefined);
+  });
+});
+
+describe('runCommand active environment announcement (AC-9)', () => {
+  it('prints Active environment before a write verb', async () => {
+    mockGetActiveEnv.mockReturnValue({ isProduction: false, name: 'intQA' });
+    setInvokedCommand('post', 'debit-memo');
+    await makeProgram().parseAsync(['node', 'zdf', 'run']);
+    expect(mockInfo).toHaveBeenCalledWith('Active environment: intQA');
+  });
+
+  it('does not print it for pull/list', async () => {
+    for (const verb of ['pull', 'list']) {
+      setInvokedCommand(verb, 'account');
+      await makeProgram().parseAsync(['node', 'zdf', 'run']);
+    }
+    expect(mockInfo).not.toHaveBeenCalledWith(expect.stringContaining('Active environment'));
   });
 });

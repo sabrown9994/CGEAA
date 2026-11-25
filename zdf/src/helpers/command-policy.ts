@@ -29,6 +29,17 @@ export function classifyVerb(verb: string): VerbClass {
   return READ_VERBS.has(verb) ? 'read' : 'write';
 }
 
+/**
+ * Write-verb invocations that are nonetheless read-only against the tenant
+ * (entries are "<verb>:<resource>"). These skip the production write policy
+ * and the active-environment announcement.
+ */
+export const READ_ONLY_INVOCATIONS: Set<string> = new Set();
+
+export function isWriteInvocation(verb: string, resource: string): boolean {
+  return classifyVerb(verb) === 'write' && !READ_ONLY_INVOCATIONS.has(`${verb}:${resource}`);
+}
+
 export type PolicyDecision =
   | { action: 'allow' }
   | { action: 'confirm' }
@@ -44,8 +55,7 @@ export function decideProductionPolicy(input: {
 
   if (!isProduction) return { action: 'allow' };
 
-  const verbClass = classifyVerb(verb);
-  if (verbClass === 'read') return { action: 'allow' };
+  if (!isWriteInvocation(verb, resource)) return { action: 'allow' };
 
   const resourceClass = RESOURCE_CLASS[resource];
 

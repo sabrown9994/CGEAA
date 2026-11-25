@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import { getActiveEnv } from '../auth/config.js';
 import { confirmProduction } from './production-guard.js';
-import { decideProductionPolicy, getInvokedCommand } from './command-policy.js';
+import { decideProductionPolicy, getInvokedCommand, isWriteInvocation } from './command-policy.js';
 import { output } from './output.js';
 import { setDebug, setZuoraVersion, setMaxRows, APIQUERY_MAX_ROWS } from '../api/client.js';
 import {
@@ -59,6 +59,9 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
           allowProdFinancial,
         });
         if (decision.action === 'block') throw new Error(decision.reason);
+        if (isWriteInvocation(invoked.verb, invoked.resource)) {
+          output.info(`Active environment: ${env.name}`);
+        }
         if (decision.action === 'confirm') await confirmProduction(env.name, { assumeYes });
       } else if (env.isProduction) {
         // No {verb, resource} context was recorded (e.g. an in-process caller invoked
