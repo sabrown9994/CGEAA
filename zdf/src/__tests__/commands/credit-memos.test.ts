@@ -414,3 +414,38 @@ describe('zdf list credit-memos', () => {
     exitSpy.mockRestore();
   });
 });
+
+describe('zdf list credit-memos pagination and key casing', () => {
+  const ACC = 'a'.repeat(32);
+  let logs: string[];
+  beforeEach(() => {
+    logs = [];
+    vi.spyOn(console, 'log').mockImplementation((...a: unknown[]) => { logs.push(a.join(' ')); });
+  });
+  const run = (...args: string[]) => makeProgram().parseAsync(['node', 'zdf', 'list', 'credit-memos', '--account', ACC, ...args]);
+
+  it('reads the lowercase list key and the camelCase key', async () => {
+    mockGet.mockResolvedValueOnce({ creditmemos: [{ number: 'LOW-1', status: 'Posted' }] });
+    await run();
+    expect(logs.join('\n')).toContain('LOW-1');
+    logs.length = 0;
+    mockGet.mockResolvedValueOnce({ creditMemos: [{ number: 'CAMEL-1', status: 'Posted' }] });
+    await run();
+    expect(logs.join('\n')).toContain('CAMEL-1');
+  });
+
+  it('terminates on an empty page that repeats nextPage', async () => {
+    mockGet.mockResolvedValue({ creditMemos: [], nextPage: '/v1/credit-memos?page=2' });
+    await run();
+    expect(mockGet).toHaveBeenCalledTimes(1);
+  });
+
+  it('terminates a non-empty nextPage cycle with a warning', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockGet.mockResolvedValue({ creditMemos: [{ number: 'M', status: 'Posted' }], nextPage: '/v1/credit-memos?page=2' });
+    await run();
+    expect(mockGet.mock.calls.length).toBeLessThanOrEqual(3);
+    expect(warn.mock.calls.join(' ')).toContain('nextPage repeated');
+    warn.mockRestore();
+  });
+});

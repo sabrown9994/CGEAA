@@ -2,7 +2,10 @@
  * (`{statusCode, message, errors[]}`, see handleAxiosError), not `Error`s, so `String(err)` would
  * print `[object Object]`. */
 export function reasonText(err: unknown): string {
-  if (err instanceof Error) return err.message;
+  if (err instanceof Error) {
+    const cause = (err as Error & { cause?: unknown }).cause;
+    return cause !== undefined && cause !== null ? `${err.message} (cause: ${reasonText(cause)})` : err.message;
+  }
   if (typeof err === 'string') return err;
   if (err && typeof err === 'object') {
     const e = err as { statusCode?: unknown; message?: unknown; errors?: unknown };
@@ -20,6 +23,6 @@ export function reasonText(err: unknown): string {
     const s = JSON.stringify(err);
     return s === undefined ? String(err) : s;
   } catch {
-    return String(err);
+    return '<unserializable error object>';
   }
 }

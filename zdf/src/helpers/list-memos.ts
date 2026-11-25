@@ -58,9 +58,15 @@ async function listMemos(k: MemoKind, opts: Opts): Promise<void> {
     `/v1/${k.kind}-memos?accountId=${encodeURIComponent(accountId)}` +
     (opts.date ? `&${k.dateParam}=${encodeURIComponent(opts.date)}` : '') +
     '&pageSize=40';
+  const seen = new Set<string>();
   while (url) {
+    seen.add(url);
     const res: Rec = await apiGet<Rec>(url);
-    const page = (res[k.listKey] as Rec[] | undefined) ?? [];
+    // Zuora's list key casing is not uniform (e.g. `debitmemos`); match case-insensitively.
+    // Task 13 verifies the real casing live.
+    const wanted = k.listKey.toLowerCase();
+    const key = Object.keys(res).find((x) => x.toLowerCase() === wanted);
+    const page = (key ? (res[key] as Rec[] | undefined) : undefined) ?? [];
     for (const m of page) {
       if (scanned >= max) { truncated = true; break; }
       scanned += 1;
@@ -70,8 +76,14 @@ async function listMemos(k: MemoKind, opts: Opts): Promise<void> {
     }
     if (truncated) break;
     const next = res['nextPage'] as string | undefined;
-    if (next && scanned >= max) { truncated = true; break; }
-    url = next ? toRelative(next) : undefined;
+    if (!next || page.length === 0) break;
+    if (scanned >= max) { truncated = true; break; }
+    const nextUrl = toRelative(next);
+    if (seen.has(nextUrl)) {
+      output.warn(`list ${k.kind}-memos: nextPage repeated (${nextUrl}); stopping pagination.`);
+      break;
+    }
+    url = nextUrl;
   }
   if (truncated) {
     output.warn(`list ${k.kind}-memos: stopped after ${max} memos; more may remain. Re-run with --max-items <n> to raise the cap.`);
