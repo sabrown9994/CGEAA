@@ -6,6 +6,10 @@ import { assertSuccess, assertReadSuccess, ZuoraWriteResponse } from '../helpers
 import { getOrCreate } from '../helpers/upsert-command.js';
 import { reasonText } from '../helpers/reason-text.js';
 import type { MemoKind } from '../helpers/memo-standalone.js';
+import {
+  fmtMoney, parseAmount, planApplication, planUnapplication,
+  type CreditMemoState, type TargetKind, type TargetState,
+} from '../helpers/memo-apply.js';
 
 type Rec = Record<string, unknown>;
 
@@ -51,6 +55,103 @@ async function postMemo(kind: MemoKind, key: string): Promise<void> {
   output.warn('Posted memos cannot be unposted or deleted on this tenant.');
 }
 
+// ---------------------------------------------------------------------------
+// apply / unapply credit-memo (AC-3)
+// ---------------------------------------------------------------------------
+
+type ApplyOpts = { invoice?: string; debitMemo?: string; amount?: string };
+type Doc<S> = { id: string; state: S };
+
+/** A balance field must be a finite number — never assume 0 or "full" when it is missing. */
+function money(rec: Rec, field: string, what: string): number {
+  const v = rec[field];
+  if (typeof v !== 'number' || !Number.isFinite(v)) {
+    throw new Error(`${what} has no numeric ${field} (got ${JSON.stringify(v ?? null)}); refusing to guess`);
+  }
+  return v;
+}
+
+async function fetchCreditMemo(key: string): Promise<Doc<CreditMemoState>> {
+  const rec = await resolveMemo('credit-memo', key);
+  const number = String(rec['number'] ?? rec['creditMemoNumber'] ?? rec['memoNumber'] ?? key);
+  const what = `credit memo ${number}`;
+  const unapplied = rec['unappliedAmount'];
+  if (typeof unapplied !== 'number' || !Number.isFinite(unapplied)) {
+    throw new Error(`${what} has no numeric unapplied amount (unappliedAmount=${JSON.stringify(unapplied ?? null)}); refusing to guess`);
+  }
+  return { id: rec['id'] as string, state: { number, status: String(rec['status']), unappliedAmount: unapplied } };
+}
+
+async function fetchTarget(kind: TargetKind, key: string): Promise<Doc<TargetState>> {
+  let rec: Rec;
+  let number: string;
+  if (kind === 'invoice') {
+    rec = await apiGet<Rec>(`/v1/invoices/${encodeURIComponent(key)}`);
+    assertReadSuccess(rec as { success?: boolean }, 'invoice fetch');
+    if (!rec || typeof rec['id'] !== 'string' || !rec['id']) throw new Error(`invoice ${key} not found`);
+    number = String(rec['invoiceNumber'] ?? rec['number'] ?? key);
+  } else {
+    rec = await resolveMemo('debit-memo', key);
+    number = String(rec['number'] ?? rec['debitMemoNumber'] ?? rec['memoNumber'] ?? key);
+  }
+  const label = kind === 'invoice' ? 'invoice' : 'debit memo';
+  const balance = money(rec, 'balance', `${label} ${number}`);
+  return { id: rec['id'] as string, state: { kind, number, status: String(rec['status']), balance } };
+}
+
+function stateLine(cm: CreditMemoState, t: TargetState): string {
+  const label = t.kind === 'invoice' ? 'Invoice' : 'Debit memo';
+  return `Credit memo ${cm.number}: unapplied ${fmtMoney(cm.unappliedAmount)} | ${label} ${t.number}: open balance ${fmtMoney(t.balance)}`;
+}
+
+/** Flag validation — runs before ANY network call. */
+function parseApplyOpts(verb: 'apply' | 'unapply', opts: ApplyOpts): { kind: TargetKind; key: string; amount?: number } {
+  const hasInv = opts.invoice !== undefined;
+  const hasDm = opts.debitMemo !== undefined;
+  if (hasInv === hasDm) {
+    throw new Error(`${verb} credit-memo requires exactly one of --invoice or --debit-memo`);
+  }
+  if (verb === 'unapply' && opts.amount === undefined) throw new Error('unapply requires --amount <n>');
+  const amount = opts.amount === undefined ? undefined : parseAmount(opts.amount);
+  return hasInv
+    ? { kind: 'invoice', key: opts.invoice as string, amount }
+    : { kind: 'debit-memo', key: opts.debitMemo as string, amount };
+}
+
+async function applyOrUnapply(verb: 'apply' | 'unapply', cmKey: string, opts: ApplyOpts): Promise<void> {
+  const { kind, key, amount: requested } = parseApplyOpts(verb, opts);
+
+  const cm = await fetchCreditMemo(cmKey);
+  const target = await fetchTarget(kind, key);
+  output.info(stateLine(cm.state, target.state));
+
+  const { amount } = verb === 'apply'
+    ? planApplication(cm.state, target.state, requested)
+    : planUnapplication(requested);
+  if (verb === 'apply' && requested === undefined) {
+    const label = kind === 'invoice' ? 'invoice' : 'debit memo';
+    output.info(
+      `No --amount given: applying ${fmtMoney(amount)} (the lesser of credit memo unapplied ` +
+      `${fmtMoney(cm.state.unappliedAmount)} and ${label} ${target.state.number} open balance ${fmtMoney(target.state.balance)})`
+    );
+  }
+
+  const body = kind === 'invoice'
+    ? { invoices: [{ invoiceId: target.id, amount }] }
+    : { debitMemos: [{ debitMemoId: target.id, amount }] };
+  const res = await apiPut<ZuoraWriteResponse>(`/v1/credit-memos/${cm.id}/${verb}`, body);
+  assertSuccess(res, `credit-memo ${verb}`);
+
+  const done = verb === 'apply' ? 'Applied' : 'Unapplied';
+  try {
+    const cmAfter = await fetchCreditMemo(cm.id);
+    const targetAfter = await fetchTarget(kind, target.id);
+    output.success(`${done} ${fmtMoney(amount)} — ${stateLine(cmAfter.state, targetAfter.state)}`);
+  } catch (e) {
+    output.warn(`${verb === 'apply' ? 'application' : 'unapplication'} succeeded; could not re-read the documents: ${reasonText(e)}`);
+  }
+}
+
 export function register(program: Command): void {
   const postCmd = getOrCreate(program, 'post', 'Post a Draft memo (irreversible on this tenant)');
   for (const kind of KINDS) {
@@ -59,5 +160,22 @@ export function register(program: Command): void {
       .description(`Post a Draft ${kind.replace('-', ' ')} by id or number (cannot be undone)`)
       .action((key: string) => runCommand(program, () => postMemo(kind, key))());
   }
-  // Task 9: register 'apply' / 'unapply' verbs here the same way.
+
+  const applyCmd = getOrCreate(program, 'apply', 'Apply a Posted credit memo to an invoice or debit memo');
+  applyCmd
+    .command('credit-memo <creditMemo>')
+    .description('Apply a credit memo (id or number) to exactly one of --invoice / --debit-memo; refuses over-application')
+    .option('--invoice <invoice>', 'target invoice (id or number)')
+    .option('--debit-memo <debitMemo>', 'target debit memo (id or number)')
+    .option('--amount <n>', 'amount to apply (default: lesser of CM unapplied and target open balance)')
+    .action((cmKey: string, opts: ApplyOpts) => runCommand(program, () => applyOrUnapply('apply', cmKey, opts))());
+
+  const unapplyCmd = getOrCreate(program, 'unapply', 'Reverse a credit memo application');
+  unapplyCmd
+    .command('credit-memo <creditMemo>')
+    .description('Unapply an amount of a credit memo from exactly one of --invoice / --debit-memo')
+    .option('--invoice <invoice>', 'target invoice (id or number)')
+    .option('--debit-memo <debitMemo>', 'target debit memo (id or number)')
+    .option('--amount <n>', 'amount to unapply (required)')
+    .action((cmKey: string, opts: ApplyOpts) => runCommand(program, () => applyOrUnapply('unapply', cmKey, opts))());
 }
