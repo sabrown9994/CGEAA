@@ -3,6 +3,7 @@ import { getActiveEnv } from '../auth/config.js';
 import { confirmProduction } from './production-guard.js';
 import { decideProductionPolicy, getInvokedCommand, isWriteInvocation } from './command-policy.js';
 import { output } from './output.js';
+import { describeErrorForDebug } from './redact.js';
 import { setDebug, setZuoraVersion, setMaxRows, APIQUERY_MAX_ROWS } from '../api/client.js';
 import {
   setNoDependency,
@@ -97,7 +98,9 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
         }
       } else {
         output.error(e instanceof Error ? e.message : String(e));
-        if (debug) console.error(e);
+        // Never dump the raw thrown value: an AxiosError (e.g. from the OAuth token request)
+        // carries the Authorization header / client secret, which util.inspect would print.
+        if (debug) console.error('[zdf:debug]', describeErrorForDebug(e));
       }
       process.exit(1);
     }

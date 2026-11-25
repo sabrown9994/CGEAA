@@ -148,3 +148,34 @@ describe('runCommand active environment announcement (AC-9)', () => {
     expect(mockInfo).not.toHaveBeenCalledWith(expect.stringContaining('Active environment'));
   });
 });
+
+describe('runCommand --debug error dump is sanitized (fix wave D2)', () => {
+  it('prints a sanitized description, never the raw AxiosError (Authorization header / client secret)', async () => {
+    const p = new Command();
+    p.option('--debug');
+    p.command('boom').action(() => runCommand(p, async () => {
+      throw Object.assign(new Error('Request failed with status code 401'), {
+        isAxiosError: true,
+        code: 'ERR_BAD_REQUEST',
+        response: { status: 401, data: {} },
+        config: {
+          method: 'post',
+          url: 'https://rest.test.zuora.com/oauth/token',
+          headers: { Authorization: 'Bearer RAW-BEARER' },
+          data: 'grant_type=client_credentials&client_id=cid&client_secret=RAW-SECRET',
+        },
+        request: { _header: 'POST /oauth/token\r\nAuthorization: Bearer RAW-BEARER' },
+      });
+    })());
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((c?: number) => { throw new Error(`exit ${c}`); }) as never);
+    await p.parseAsync(['node', 'zdf', '--debug', 'boom']).catch(() => undefined);
+    const out = errSpy.mock.calls.map((c) => c.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')).join('\n');
+    errSpy.mockRestore();
+    exitSpy.mockRestore();
+    expect(out).toContain('[zdf:debug]');
+    expect(out).toContain('status=401');
+    expect(out).toContain('request=POST https://rest.test.zuora.com/oauth/token');
+    expect(out).not.toMatch(/RAW-BEARER|RAW-SECRET|_header/);
+  });
+});

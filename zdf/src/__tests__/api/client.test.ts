@@ -427,3 +427,39 @@ describe('debug logging redaction', () => {
     spy.mockRestore();
   });
 });
+
+describe('error redaction (fix wave D2/D3)', () => {
+  it('a transport error (no response) is rethrown as a fresh Error carrying no headers / request', async () => {
+    mockRequest.mockRejectedValue(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), {
+      isAxiosError: true,
+      code: 'ECONNREFUSED',
+      config: { url: '/v1/accounts/1', headers: { Authorization: 'Bearer tok' } },
+      request: { _header: 'Authorization: Bearer tok' },
+    }));
+    const e = (await apiGet('/v1/accounts/1?x=1').catch((x: unknown) => x)) as Error & { code?: string; config?: unknown; request?: unknown };
+    expect(e).toBeInstanceOf(Error);
+    expect(e.message).toBe('connect ECONNREFUSED 127.0.0.1:443');
+    expect(e.code).toBe('ECONNREFUSED');
+    expect(e.config).toEqual({ method: 'GET', url: '/v1/accounts/1' });
+    expect(e.request).toBeUndefined();
+    expect(JSON.stringify(e.config)).not.toContain('tok');
+  });
+
+  it('a non-axios thrown value is rethrown unchanged', async () => {
+    const boom = new Error('boom');
+    mockRequest.mockRejectedValue(boom);
+    await expect(apiGet('/v1/accounts/1')).rejects.toBe(boom);
+  });
+
+  it('the bare-HTTP-status body snippet is redacted (presigned values and bearer tokens), object and string bodies', async () => {
+    const signed = 'https://s3.example/r?X-Amz-Signature=SIG&X-Amz-Security-Token=TOK';
+    mockRequest.mockRejectedValueOnce({ response: { status: 502, data: { data: { dataFile: signed }, echo: 'Authorization: Bearer LEAKED' } } });
+    const e1 = (await apiGet('/query/jobs/j1').catch((x: unknown) => x)) as { message: string };
+    expect(e1.message).toMatch(/^HTTP 502: /);
+    expect(e1.message).not.toMatch(/X-Amz-|SIG|TOK|LEAKED/);
+    mockRequest.mockRejectedValueOnce({ response: { status: 503, data: `gateway echo ${signed} Bearer LEAKED` } });
+    const e2 = (await apiGet('/query/jobs/j1').catch((x: unknown) => x)) as { message: string };
+    expect(e2.message).toMatch(/^HTTP 503: /);
+    expect(e2.message).not.toMatch(/X-Amz-|SIG|TOK|LEAKED/);
+  });
+});

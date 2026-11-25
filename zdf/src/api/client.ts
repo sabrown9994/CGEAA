@@ -4,7 +4,7 @@ import { getActiveEnv } from '../auth/config.js';
 import { ensureToken } from '../auth/token.js';
 import type { ZuoraErrorResponse } from '../types.js';
 import { output } from '../helpers/output.js';
-import { redactPresigned } from '../helpers/redact.js';
+import { redactPresigned, scrubSecrets } from '../helpers/redact.js';
 
 let debugEnabled = false;
 
@@ -156,12 +156,14 @@ function handleAxiosError(err: unknown, method: string, path: string): never {
           : `HTTP ${status}`;
 
     // If we ended up with a bare HTTP status but the body is non-empty, append a snippet
-    // so no error detail is ever fully swallowed when not in --debug mode
+    // so no error detail is ever fully swallowed when not in --debug mode. The snippet ends up on
+    // stderr (and CI logs), so it is redacted first: presigned-S3 values (`redactPresigned`, e.g. a
+    // job record's `dataFile` echoed in a 5xx body) and bearer / secret parameters (`scrubSecrets`).
     if (message === `HTTP ${status}` && body && typeof body === 'object' && Object.keys(body).length > 0) {
-      const snippet = JSON.stringify(body).substring(0, 500);
+      const snippet = scrubSecrets(JSON.stringify(redactPresigned(body))).substring(0, 500);
       message = `HTTP ${status}: ${snippet}${snippet.length === 500 ? '...' : ''}`;
     } else if (message === `HTTP ${status}` && body && typeof body === 'string' && body.length > 0) {
-      const snippet = body.substring(0, 500);
+      const snippet = scrubSecrets(redactPresigned(body)).substring(0, 500);
       message = `HTTP ${status}: ${snippet}${snippet.length === 500 ? '...' : ''}`;
     }
 
@@ -171,6 +173,19 @@ function handleAxiosError(err: unknown, method: string, path: string): never {
       errors,
     };
     throw zuoraErr;
+  }
+  // Transport failure (no HTTP response: ECONNREFUSED, ETIMEDOUT, DNS, …). A raw AxiosError
+  // carries `config.headers.Authorization` (the bearer token) and `request._header`, so it must
+  // never escape this module — any caller that dumps it (e.g. `--debug`) would print the token.
+  // Rethrow a fresh Error with only the safe fields: message, code and method + path.
+  if ((err as { isAxiosError?: unknown } | null)?.isAxiosError === true) {
+    log(`✖ ${method} ${path} (no response: ${axiosErr.code ?? 'unknown'})`);
+    const safe = new Error(scrubSecrets(typeof axiosErr.message === 'string' && axiosErr.message ? axiosErr.message : 'request failed')) as Error & {
+      code?: string; config?: { method: string; url: string };
+    };
+    if (typeof axiosErr.code === 'string') safe.code = axiosErr.code;
+    safe.config = { method, url: path.replace(/[?#].*$/, '') };
+    throw safe;
   }
   throw err;
 }
