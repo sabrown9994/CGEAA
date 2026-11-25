@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Command } from 'commander';
 
 const mockGet = vi.hoisted(() => vi.fn());
@@ -6,7 +6,9 @@ const mockPost = vi.hoisted(() => vi.fn());
 const mockPut = vi.hoisted(() => vi.fn());
 const mockDelete = vi.hoisted(() => vi.fn());
 const mockQuery = vi.hoisted(() => vi.fn());
-vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiPut: mockPut, apiDelete: mockDelete, apiQuery: mockQuery, setDebug: vi.fn(), setZuoraVersion: vi.fn(), setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
+const mockAtLeast = vi.hoisted(() => vi.fn(() => false));
+type Spy = { mock: { calls: unknown[][] }; mockRestore: () => void };
+vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiPut: mockPut, apiDelete: mockDelete, apiQuery: mockQuery, setDebug: vi.fn(), setZuoraVersion: vi.fn(), zuoraVersionAtLeast: mockAtLeast, setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
 
 const mockResolve = vi.hoisted(() => vi.fn());
 vi.mock('../../helpers/dependency-graph.js', () => ({
@@ -86,14 +88,20 @@ describe('zdf create credit-memo', () => {
     exitSpy.mockRestore();
   });
 
-  it('throws and exits non-zero when --invoice is missing', async () => {
+  it('throws and exits non-zero when neither --invoice nor --account is given (message names both)', async () => {
     mockRead.mockReturnValue({ accountId: 'acct-1' });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
     await expect(
       makeProgram().parseAsync(['node', 'zdf', 'create', 'credit-memo', 'my-cm'])
     ).rejects.toThrow('exit');
+    const msg = errSpy.mock.calls.flat().join(' ');
+    expect(msg).toContain('--invoice');
+    expect(msg).toContain('--account');
     expect(mockPost).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
     exitSpy.mockRestore();
+    errSpy.mockRestore();
   });
 
   it('the body posted to Zuora never carries a _zdf map (create off a file that was previously pulled)', async () => {
@@ -447,5 +455,124 @@ describe('zdf list credit-memos pagination and key casing', () => {
     expect(mockGet.mock.calls.length).toBeLessThanOrEqual(3);
     expect(warn.mock.calls.join(' ')).toContain('nextPage repeated');
     warn.mockRestore();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Task 7 (AC-1.8 / G1): standalone charge-based credit memo create (`--account`).
+// ---------------------------------------------------------------------------------------------
+const CM_BODY = {
+  accountId: '8a3681c984ae21d60184bf7c78b1326f',
+  reasonCode: 'Correcting invoice error',
+  comment: 'CM offset',
+  charges: [{ serviceStartDate: '2026-11-30', serviceEndDate: '2026-11-30', chargeId: '8a3684e48a649c0e018a696c084f1e09', memoItemAmount: 86.67 }],
+};
+const CM_ACCT = '8a3681c984ae21d60184bf7c78b1326f';
+
+function routeCmGets(overrides: Record<string, unknown> = {}) {
+  const routes: Record<string, unknown> = {
+    '/v1/credit-memos/new-cm-id': { success: true, id: 'new-cm-id', number: 'CM00000077', status: 'Draft', totalAmount: 87.19, taxAmount: 0.52 },
+    '/v1/credit-memos/new-cm-id/items': { success: true, items: [{ id: 'ci-1' }] },
+    '/v1/credit-memos/new-cm-id/items/ci-1/taxation-items': { success: true, data: [{ name: 'STATE TAX', jurisdiction: 'MASSACHUSETTS', taxRate: 0.0046, taxAmount: 0.4, taxDate: '2026-11-25' }] },
+    ...overrides,
+  };
+  mockGet.mockImplementation(async (path: string) => {
+    if (!(path in routes)) throw { statusCode: 404, message: `unrouted ${path}` };
+    const v = routes[path];
+    if (v instanceof Error) throw v;
+    return v;
+  });
+}
+
+describe('zdf create credit-memo — flag matrix (fails before any network call)', () => {
+  let errSpy: Spy;
+  let exitSpy: Spy;
+  beforeEach(() => {
+    mockAtLeast.mockReset(); mockAtLeast.mockReturnValue(false);
+    mockRead.mockReturnValue(JSON.parse(JSON.stringify(CM_BODY)));
+    errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+  });
+  afterEach(() => { errSpy.mockRestore(); exitSpy.mockRestore(); });
+
+  async function expectRejected(args: string[], pattern: RegExp) {
+    await expect(makeProgram().parseAsync(['node', 'zdf', 'create', 'credit-memo', 'my-cm', ...args])).rejects.toThrow('exit');
+    expect(errSpy.mock.calls.flat().join(' ')).toMatch(pattern);
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
+  }
+
+  it('--auto-pay is rejected for credit memos (with --account)', () => expectRejected(['--account', CM_ACCT, '--auto-pay'], /--auto-pay.*debit memos only/));
+  it('--auto-pay is rejected for credit memos (with --invoice)', () => expectRejected(['--invoice', 'inv-1', '--auto-pay'], /--auto-pay/));
+  it('both --invoice and --account → error', () => expectRejected(['--invoice', 'inv-1', '--account', CM_ACCT], /mutually exclusive/));
+  it('--post with --invoice → error', () => expectRejected(['--invoice', 'inv-1', '--post'], /--post.*--account/));
+  it('taxItems → rejected with the credit-memo message', () => {
+    mockRead.mockReturnValue({ ...CM_BODY, taxItems: [] });
+    return expectRejected(['--account', CM_ACCT], /Charge-based credit memos are always tax-calculated by the tax engine/);
+  });
+  it('nested charges[0].taxAutoCalculation:false → rejected', () => {
+    mockRead.mockReturnValue({ ...CM_BODY, charges: [{ ...CM_BODY.charges[0], taxAutoCalculation: false }] });
+    return expectRejected(['--account', CM_ACCT], /always tax-calculated.*charges\[0\]/);
+  });
+});
+
+describe('zdf create credit-memo --invoice — regression: body posted verbatim', () => {
+  it('posts taxItems / autoPost / autoApplyToInvoiceUponPosting untouched to the invoice-scoped endpoint', async () => {
+    const body = {
+      autoPost: true,
+      autoApplyToInvoiceUponPosting: true,
+      items: [{ invoiceItemId: 'ii-1', amount: 10, skuName: 'SKU-1', taxItems: [{ invoiceTaxItemId: 't1', amount: 0.5 }] }],
+    };
+    mockRead.mockReturnValue(JSON.parse(JSON.stringify(body)));
+    mockPost.mockResolvedValue({ success: true, id: 'new-cm-id' });
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'credit-memo', 'my-cm', '--invoice', 'inv-1']);
+    expect(mockPost).toHaveBeenCalledTimes(1);
+    expect(mockPost).toHaveBeenCalledWith('/v1/credit-memos/invoice/inv-1', body);
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+});
+
+describe('zdf create credit-memo --account (standalone charge-based)', () => {
+  let logSpy: Spy;
+  let warnSpy: Spy;
+  beforeEach(() => {
+    mockAtLeast.mockReset(); mockAtLeast.mockReturnValue(false);
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockPost.mockResolvedValue({ success: true, id: 'new-cm-id' });
+    routeCmGets();
+  });
+  afterEach(() => { logSpy.mockRestore(); warnSpy.mockRestore(); });
+
+  it('POSTs /v1/credit-memos with normalised charges, autoPost:false and NO autoPay; prints summary + Draft hint; records _zdf', async () => {
+    mockRead.mockReturnValue(JSON.parse(JSON.stringify(CM_BODY)));
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'credit-memo', 'my-cm', '--account', CM_ACCT]);
+    expect(mockPost).toHaveBeenCalledTimes(1);
+    const [path, sent] = mockPost.mock.calls[0];
+    expect(path).toBe('/v1/credit-memos');
+    expect(sent).toEqual({ ...CM_BODY, autoPost: false });
+    expect(sent).not.toHaveProperty('autoPay');
+    expect(mockGet).toHaveBeenCalledWith('/v1/credit-memos/new-cm-id');
+    expect(mockGet).toHaveBeenCalledWith('/v1/credit-memos/new-cm-id/items/ci-1/taxation-items');
+    const out = logSpy.mock.calls.flat().join('\n');
+    expect(out).toContain('CM00000077');
+    expect(out).toContain('87.19');
+    expect(out).toMatch(/STATE TAX.*MASSACHUSETTS/);
+    expect(out).toContain('cgeaa zuora post credit-memo CM00000077');
+    expect(mockWrite).toHaveBeenCalledWith('credit-memo', 'my-cm', expect.objectContaining({
+      _zdf: { sandbox: { id: 'new-cm-id', key: 'CM00000077' } },
+    }));
+    expect(mockRename).toHaveBeenCalledWith('credit-memo', 'my-cm', 'new-cm-id');
+    // no autoPay verification on credit memos
+    expect(warnSpy.mock.calls.flat().join('\n')).not.toMatch(/autoPay/);
+  });
+
+  it('--post sets autoPost true; 330.0 emits productRatePlanChargeId+amount', async () => {
+    mockAtLeast.mockReturnValue(true);
+    mockRead.mockReturnValue(JSON.parse(JSON.stringify(CM_BODY)));
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'credit-memo', 'my-cm', '--account', CM_ACCT, '--post']);
+    const sent = mockPost.mock.calls[0][1] as Record<string, unknown>;
+    expect(sent['autoPost']).toBe(true);
+    expect(sent['charges']).toEqual([{ serviceStartDate: '2026-11-30', serviceEndDate: '2026-11-30', productRatePlanChargeId: '8a3684e48a649c0e018a696c084f1e09', amount: 86.67 }]);
   });
 });

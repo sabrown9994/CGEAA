@@ -11,6 +11,7 @@ import { resolveTargetId, matchInvoiceItems, crossTenantKeyValue } from '../help
 import { stripEnvMap, activeEnvName, getEnvEntry, setEnvEntry } from '../helpers/env-map.js';
 import { toMemoCreateBody } from '../helpers/create-shape.js';
 import { registerListMemos } from '../helpers/list-memos.js';
+import { resolveCreateMode, createStandaloneMemo } from '../helpers/memo-standalone.js';
 import { getOrCreate, capturePriorEnvMap, carryForwardEnvMap, carryForwardEnvMapToFile, deleteStaleSourceFile } from '../helpers/upsert-command.js';
 
 const RESOURCE = 'debit-memo';
@@ -80,21 +81,26 @@ export function register(program: Command): void {
       })()
     );
 
-  // Bare POST /v1/debit-memos is unreliable on this tenant (live-verified). Debit
-  // memos must be created from a source invoice via the invoice-scoped endpoint,
-  // POST /v1/debit-memos/invoice/{invoiceKey}. The caller must pass --invoice and
-  // is responsible for including skuName in each item (live-verified requirement).
+  // Two create paths (exactly one of --invoice / --account):
+  //  --invoice: invoice-scoped POST /v1/debit-memos/invoice/{invoiceKey} — the body is posted
+  //    verbatim (caller includes skuName per item, live-verified requirement). The memo lands on
+  //    the INVOICE'S OWNER.
+  //  --account: standalone charge-based POST /v1/debit-memos with charges[] (FINT-17214 G1) —
+  //    lands on the named account; tax always engine-calculated; Draft by default. See
+  //    helpers/memo-standalone.ts.
   createCmd
     .command('debit-memo <name>')
-    .description('Create a debit memo in Zuora from a local file, scoped to a source invoice (--invoice)')
+    .description('Create a debit memo from a local file: invoice-scoped (--invoice) or standalone charge-based on an account (--account)')
     .option('-f, --file <path>', `path to JSON file (defaults to ${getOutputDir()}/debit-memos/<name>.json)`)
-    .option('--invoice <invoiceId>', 'source invoice ID to create the debit memo from')
-    .action((name: string, opts: { file?: string; invoice?: string }) =>
+    .option('--invoice <invoiceId>', 'source invoice ID to create the debit memo from (invoice-scoped)')
+    .option('--account <accountKey>', 'account number or 32-hex id to create a standalone charge-based debit memo on (body needs charges[])')
+    .option('--auto-pay', 'with --account: set autoPay true (default false — an offsetting memo must not trigger a card charge)')
+    .option('--post', 'with --account: create the memo Posted (autoPost true; default Draft so the engine-calculated tax can be reviewed)')
+    .action((name: string, opts: { file?: string; invoice?: string; account?: string; autoPay?: boolean; post?: boolean }) =>
       runCommand(program, async () => {
-        if (!opts.invoice) {
-          throw new Error(
-            'create debit-memo requires --invoice <invoiceId>. Debit memos must be created from a source invoice.'
-          );
+        if (resolveCreateMode(RESOURCE, opts) === 'account') {
+          await createStandaloneMemo(RESOURCE, name, { ...opts, account: opts.account as string });
+          return;
         }
         const body: unknown = opts.file
           ? JSON.parse(readFileSync(opts.file, 'utf-8')) as unknown

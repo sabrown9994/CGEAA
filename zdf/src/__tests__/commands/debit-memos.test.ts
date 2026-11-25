@@ -1,12 +1,17 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Command } from 'commander';
+import { mkdtempSync, writeFileSync as fsWrite, readFileSync as fsRead, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
 const mockGet = vi.hoisted(() => vi.fn());
 const mockPost = vi.hoisted(() => vi.fn());
 const mockPut = vi.hoisted(() => vi.fn());
 const mockDelete = vi.hoisted(() => vi.fn());
 const mockQuery = vi.hoisted(() => vi.fn());
-vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiPut: mockPut, apiDelete: mockDelete, apiQuery: mockQuery, setDebug: vi.fn(), setZuoraVersion: vi.fn(), setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
+const mockAtLeast = vi.hoisted(() => vi.fn(() => false));
+type Spy = { mock: { calls: unknown[][] }; mockRestore: () => void };
+vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiPut: mockPut, apiDelete: mockDelete, apiQuery: mockQuery, setDebug: vi.fn(), setZuoraVersion: vi.fn(), zuoraVersionAtLeast: mockAtLeast, setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
 
 const mockResolve = vi.hoisted(() => vi.fn());
 vi.mock('../../helpers/dependency-graph.js', () => ({
@@ -86,14 +91,20 @@ describe('zdf create debit-memo', () => {
     exitSpy.mockRestore();
   });
 
-  it('throws and exits non-zero when --invoice is missing', async () => {
+  it('throws and exits non-zero when neither --invoice nor --account is given (message names both)', async () => {
     mockRead.mockReturnValue({ accountId: 'acct-1' });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
     await expect(
       makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'my-dm'])
     ).rejects.toThrow('exit');
+    const msg = errSpy.mock.calls.flat().join(' ');
+    expect(msg).toContain('--invoice');
+    expect(msg).toContain('--account');
     expect(mockPost).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
     exitSpy.mockRestore();
+    errSpy.mockRestore();
   });
 
   it('the body posted to Zuora never carries a _zdf map (create off a file that was previously pulled)', async () => {
@@ -446,5 +457,285 @@ describe('zdf list debit-memos pagination and key casing', () => {
     expect(mockGet.mock.calls.length).toBeLessThanOrEqual(3);
     expect(warn.mock.calls.join(' ')).toContain('nextPage repeated');
     warn.mockRestore();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Task 7 (AC-1 / G1): standalone charge-based create (`--account`) + flag matrix + regression of
+// the invoice-scoped path.
+// ---------------------------------------------------------------------------------------------
+
+// FINT-17214 bodies, copied verbatim from FinSys/Zuora/zdf-output/fint-17214/create-bodies/.
+const TICKET_04 = {
+  accountId: '8a3681c984ae21d60184bf7c78b1326f',
+  reasonCode: 'One Time Charge',
+  comment: 'DM generated to offset CMCG00056656 - system generated on the wrong account due to SUB ownership change',
+  autoPost: true,
+  charges: [
+    { serviceStartDate: '2026-11-30', serviceEndDate: '2026-11-30', chargeId: '8a3684e48a649c0e018a696c084f1e09', memoItemAmount: 86.67 },
+  ],
+  autoPay: false,
+};
+const TICKET_PROD_05 = { ...TICKET_04, autoPost: false };
+const ACCT_ID = '8a3681c984ae21d60184bf7c78b1326f';
+
+function routeGets(overrides: Record<string, unknown> = {}) {
+  const routes: Record<string, unknown> = {
+    '/v1/debit-memos/new-dm-id': { success: true, id: 'new-dm-id', number: 'DM00000123', status: 'Draft', totalAmount: 87.19, taxAmount: 0.52, autoPay: false },
+    '/v1/debit-memos/new-dm-id/items': { success: true, items: [{ id: 'item-1' }] },
+    '/v1/debit-memos/new-dm-id/items/item-1/taxation-items': {
+      success: true,
+      data: [
+        { name: 'STATE TAX', jurisdiction: 'MASSACHUSETTS', taxRate: 0.0046, taxAmount: 0.4, taxDate: '2026-11-25' },
+        { name: 'CITY TAX', jurisdiction: 'BOSTON', taxRate: 0.0014, taxAmount: 0.12, taxDate: '2026-11-25' },
+      ],
+    },
+    ...overrides,
+  };
+  mockGet.mockImplementation(async (path: string) => {
+    if (!(path in routes)) throw { statusCode: 404, message: `unrouted ${path}` };
+    const v = routes[path];
+    if (v instanceof Error) throw v;
+    return v;
+  });
+}
+
+describe('zdf create debit-memo — flag matrix (fails before any network call)', () => {
+  let errSpy: Spy;
+  let exitSpy: Spy;
+  beforeEach(() => {
+    mockAtLeast.mockReset(); mockAtLeast.mockReturnValue(false);
+    mockRead.mockReturnValue({ charges: [{ chargeId: 'c', memoItemAmount: 1 }] });
+    errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+  });
+  afterEach(() => { errSpy.mockRestore(); exitSpy.mockRestore(); });
+
+  async function expectRejected(args: string[], pattern: RegExp) {
+    await expect(makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'my-dm', ...args])).rejects.toThrow('exit');
+    expect(errSpy.mock.calls.flat().join(' ')).toMatch(pattern);
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
+  }
+
+  it('both --invoice and --account → error', () => expectRejected(['--invoice', 'inv-1', '--account', 'A1'], /mutually exclusive/));
+  it('--auto-pay with --invoice → error', () => expectRejected(['--invoice', 'inv-1', '--auto-pay'], /--auto-pay.*--account/));
+  it('--post with --invoice → error', () => expectRejected(['--invoice', 'inv-1', '--post'], /--post.*--account/));
+
+  it('top-level taxItems → rejected, zero apiPost', () => {
+    mockRead.mockReturnValue({ ...TICKET_PROD_05, taxItems: [{ taxAmount: 0.52 }] });
+    return expectRejected(['--account', ACCT_ID], /Charge-based debit memos are always tax-calculated by the tax engine/);
+  });
+  it('top-level taxAutoCalculation:false → rejected, zero apiPost', () => {
+    mockRead.mockReturnValue({ ...TICKET_PROD_05, taxAutoCalculation: false });
+    return expectRejected(['--account', ACCT_ID], /always tax-calculated/);
+  });
+  it('nested charges[0].taxItems → rejected, zero apiPost', () => {
+    mockRead.mockReturnValue({ ...TICKET_PROD_05, charges: [{ ...TICKET_PROD_05.charges[0], taxItems: [] }] });
+    return expectRejected(['--account', ACCT_ID], /always tax-calculated.*charges\[0\]/);
+  });
+  it('account conflict (same field type) → rejected, zero network', () => {
+    mockRead.mockReturnValue(TICKET_PROD_05);
+    return expectRejected(['--account', 'ffffffffffffffffffffffffffffffff'], /conflicts/);
+  });
+  it('bad charge amount (string) → rejected, zero network', () => {
+    mockRead.mockReturnValue({ ...TICKET_PROD_05, charges: [{ chargeId: 'c', memoItemAmount: '86.67' }] });
+    return expectRejected(['--account', ACCT_ID], /charges\[0\].*amount/);
+  });
+  it('mixed charge shapes → rejected, zero network', () => {
+    mockRead.mockReturnValue({ ...TICKET_PROD_05, charges: [{ chargeId: 'c', productRatePlanChargeId: 'c', amount: 1 }] });
+    return expectRejected(['--account', ACCT_ID], /charges\[0\]/);
+  });
+});
+
+describe('zdf create debit-memo --invoice — regression: body posted verbatim', () => {
+  it('posts taxItems / autoPost / autoApplyToInvoiceUponPosting untouched to the invoice-scoped endpoint', async () => {
+    const body = {
+      autoPost: true,
+      autoApplyToInvoiceUponPosting: true,
+      items: [{ invoiceItemId: 'ii-1', amount: 10, skuName: 'SKU-1', taxItems: [{ invoiceTaxItemId: 't1', amount: 0.5 }] }],
+      taxItems: [{ x: 1 }],
+    };
+    mockRead.mockReturnValue(JSON.parse(JSON.stringify(body)));
+    mockPost.mockResolvedValue({ success: true, id: 'new-dm-id' });
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'my-dm', '--invoice', 'inv-1']);
+    expect(mockPost).toHaveBeenCalledTimes(1);
+    expect(mockPost).toHaveBeenCalledWith('/v1/debit-memos/invoice/inv-1', body);
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+});
+
+describe('zdf create debit-memo --account (standalone charge-based)', () => {
+  let dir: string;
+  let infoSpy: Spy;
+  let warnSpy: Spy;
+  beforeEach(() => {
+    mockAtLeast.mockReset(); mockAtLeast.mockReturnValue(false);
+    dir = mkdtempSync(join(tmpdir(), 'zdf-dm-'));
+    infoSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockPost.mockResolvedValue({ success: true, id: 'new-dm-id', number: 'DM00000123' });
+    routeGets();
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); infoSpy.mockRestore(); warnSpy.mockRestore(); });
+
+  function bodyFile(body: unknown): string {
+    const p = join(dir, 'dm.json');
+    fsWrite(p, JSON.stringify(body, null, 2));
+    return p;
+  }
+  const logged = () => infoSpy.mock.calls.flat().join('\n');
+  const warned = () => warnSpy.mock.calls.flat().join('\n');
+
+  it('FINT-17214 PROD-05 body: POST /v1/debit-memos with chargeId/memoItemAmount, autoPay:false, autoPost:false', async () => {
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(mockPost).toHaveBeenCalledTimes(1);
+    const [path, sent] = mockPost.mock.calls[0];
+    expect(path).toBe('/v1/debit-memos');
+    expect(sent).toEqual({
+      accountId: ACCT_ID,
+      reasonCode: 'One Time Charge',
+      comment: TICKET_PROD_05.comment,
+      autoPost: false,
+      autoPay: false,
+      charges: [{ serviceStartDate: '2026-11-30', serviceEndDate: '2026-11-30', chargeId: '8a3684e48a649c0e018a696c084f1e09', memoItemAmount: 86.67 }],
+    });
+  });
+
+  it('FINT-17214 04 body: chargeId/memoItemAmount + autoPay:false sent; the body\'s explicit autoPost:true is honored with a warning', async () => {
+    const f = bodyFile(TICKET_04);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    const sent = mockPost.mock.calls[0][1] as Record<string, unknown>;
+    expect(sent['charges']).toEqual([{ serviceStartDate: '2026-11-30', serviceEndDate: '2026-11-30', chargeId: '8a3684e48a649c0e018a696c084f1e09', memoItemAmount: 86.67 }]);
+    expect(sent['autoPay']).toBe(false);
+    expect(sent['autoPost']).toBe(true);
+    expect(warned()).toMatch(/autoPost/);
+  });
+
+  it('--account ACG… with a body accountId: the flag wins, exactly one account field is sent', async () => {
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', 'ACG00004692', '-f', f]);
+    const sent = mockPost.mock.calls[0][1] as Record<string, unknown>;
+    expect(sent['accountNumber']).toBe('ACG00004692');
+    expect(sent).not.toHaveProperty('accountId');
+  });
+
+  it('330.0: user-facing productRatePlanChargeId+amount are sent as-is', async () => {
+    mockAtLeast.mockReturnValue(true);
+    const f = bodyFile({ ...TICKET_PROD_05, charges: [{ productRatePlanChargeId: 'prpc', amount: 86.67 }] });
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect((mockPost.mock.calls[0][1] as Record<string, unknown>)['charges']).toEqual([{ productRatePlanChargeId: 'prpc', amount: 86.67 }]);
+  });
+
+  it('--auto-pay / --post flags set autoPay/autoPost true', async () => {
+    routeGets({ '/v1/debit-memos/new-dm-id': { success: true, id: 'new-dm-id', number: 'DM00000123', status: 'Posted', totalAmount: 87.19, taxAmount: 0.52, autoPay: true } });
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f, '--auto-pay', '--post']);
+    const sent = mockPost.mock.calls[0][1] as Record<string, unknown>;
+    expect(sent['autoPay']).toBe(true);
+    expect(sent['autoPost']).toBe(true);
+    expect(warned()).not.toMatch(/mismatch|could not confirm/i);
+  });
+
+  it('reads the memo back and prints number, id, status, total, tax total and each tax line + Draft hint', async () => {
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(mockGet).toHaveBeenCalledWith('/v1/debit-memos/new-dm-id');
+    expect(mockGet).toHaveBeenCalledWith('/v1/debit-memos/new-dm-id/items');
+    expect(mockGet).toHaveBeenCalledWith('/v1/debit-memos/new-dm-id/items/item-1/taxation-items');
+    const out = logged();
+    expect(out).toContain('DM00000123');
+    expect(out).toContain('new-dm-id');
+    expect(out).toContain('Draft');
+    expect(out).toContain('87.19');
+    expect(out).toContain('0.52');
+    expect(out).toMatch(/STATE TAX.*MASSACHUSETTS/);
+    expect(out).toMatch(/CITY TAX.*BOSTON/);
+    expect(out).toContain('cgeaa zuora post debit-memo DM00000123');
+  });
+
+  it('autoPay overridden by the tenant (read-back true, requested false) → loud warning, still succeeds', async () => {
+    routeGets({ '/v1/debit-memos/new-dm-id': { success: true, id: 'new-dm-id', number: 'DM00000123', status: 'Draft', totalAmount: 87.19, taxAmount: 0.52, autoPay: true } });
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(warned()).toMatch(/autoPay/);
+    expect(warned()).toMatch(/requested false.*true/);
+    expect(logged()).toContain('Debit memo created');
+  });
+
+  it('read-back without an autoPay field → "Could not confirm autoPay" warning, still succeeds', async () => {
+    routeGets({ '/v1/debit-memos/new-dm-id': { success: true, id: 'new-dm-id', number: 'DM00000123', status: 'Draft', totalAmount: 87.19, taxAmount: 0.52 } });
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(warned()).toMatch(/Could not confirm autoPay/);
+    expect(logged()).toContain('Debit memo created');
+  });
+
+  it('taxation-items fetch failure (per item) is non-fatal too', async () => {
+    routeGets({ '/v1/debit-memos/new-dm-id/items/item-1/taxation-items': { success: false, reasons: [{ code: 50000040, message: 'tax path not found' }] } });
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(warned()).toMatch(/Could not fetch tax lines: [\s\S]*tax path not found/);
+    expect(logged()).toMatch(/Tax lines: unavailable/);
+    expect(logged()).toContain('Debit memo created');
+  });
+
+  it('tax-line fetch failure is non-fatal: warns "Could not fetch tax lines: <reason>" and still succeeds', async () => {
+    routeGets({ '/v1/debit-memos/new-dm-id/items': new Error('boom items') });
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(warned()).toMatch(/Could not fetch tax lines: .*boom items/);
+    expect(logged()).toContain('87.19');
+    expect(logged()).toContain('Debit memo created');
+  });
+
+  it('-f: writes _zdf[<env>] = {id, key: memoNumber} back into that file, preserving other envs; never into the POST', async () => {
+    const f = bodyFile({ ...TICKET_PROD_05, _zdf: { prod: { id: 'prod-id', key: 'DM-PROD' } } });
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(mockPost.mock.calls[0][1]).not.toHaveProperty('_zdf');
+    const written = JSON.parse(fsRead(f, 'utf-8'));
+    expect(written._zdf).toEqual({ prod: { id: 'prod-id', key: 'DM-PROD' }, sandbox: { id: 'new-dm-id', key: 'DM00000123' } });
+    // the file keeps the user's own authored content (not the normalised outbound body)
+    expect(written.charges).toEqual(TICKET_PROD_05.charges);
+    expect(written.autoPost).toBe(false);
+    expect(mockWrite).not.toHaveBeenCalled();
+    expect(mockRename).not.toHaveBeenCalled();
+  });
+
+  it('without -f: reads the default resource file, records _zdf and renames it to the new id', async () => {
+    mockRead.mockReturnValue(JSON.parse(JSON.stringify(TICKET_PROD_05)));
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'my-dm', '--account', ACCT_ID]);
+    expect(mockRead).toHaveBeenCalledWith('debit-memo', 'my-dm');
+    expect(mockWrite).toHaveBeenCalledWith('debit-memo', 'my-dm', expect.objectContaining({
+      _zdf: { sandbox: { id: 'new-dm-id', key: 'DM00000123' } },
+    }));
+    expect(mockRename).toHaveBeenCalledWith('debit-memo', 'my-dm', 'new-dm-id');
+  });
+
+  it('Zuora rejects the create → exit non-zero, no read-back, file untouched', async () => {
+    mockPost.mockResolvedValue({ success: false, reasons: [{ code: 53920021, message: 'Invalid parameter(s)' }] });
+    const f = bodyFile(TICKET_PROD_05);
+    const before = fsRead(f, 'utf-8');
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    await expect(makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f])).rejects.toThrow('exit');
+    expect(errSpy.mock.calls.flat().join(' ')).toContain('Invalid parameter(s)');
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(fsRead(f, 'utf-8')).toBe(before);
+    exitSpy.mockRestore(); errSpy.mockRestore();
+  });
+
+  it('read-back failure: exits non-zero saying the memo WAS created, but still records _zdf in the -f file', async () => {
+    routeGets({ '/v1/debit-memos/new-dm-id': { success: false, reasons: [{ code: 50000040, message: 'not found' }] } });
+    const f = bodyFile(TICKET_PROD_05);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    await expect(makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f])).rejects.toThrow('exit');
+    const msg = errSpy.mock.calls.flat().join(' ');
+    expect(msg).toMatch(/WAS created/);
+    expect(msg).toContain('new-dm-id');
+    expect(JSON.parse(fsRead(f, 'utf-8'))._zdf).toEqual({ sandbox: { id: 'new-dm-id', key: 'DM00000123' } });
+    exitSpy.mockRestore(); errSpy.mockRestore();
   });
 });
