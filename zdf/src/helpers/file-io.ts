@@ -2,6 +2,10 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, unlinkS
 import { join, dirname } from 'path';
 import { RESOURCE_SUBFOLDERS, OUTPUT_DIR } from '../constants.js';
 import { fileNameFor, hasNaturalKey, recordId } from './resource-registry.js';
+import { getOutputDirOverride } from './snapshot-options.js';
+
+// `--output-dir` (global option) — set per invocation by runCommand. See snapshot-options.ts.
+export { setOutputDirOverride } from './snapshot-options.js';
 
 /**
  * Natural-key-named resources write their file as `<naturalKey>.json`, but `pull` is typically
@@ -42,12 +46,14 @@ function matchesStoredId(rec: Record<string, unknown>, id: string): boolean {
   return false;
 }
 
+/** Precedence: `--output-dir` (setOutputDirOverride) → ZDF_OUTPUT_DIR → the default. Every resource
+ * reader/writer below resolves its path through this, so the override applies to all of them. */
 function outputDir(): string {
-  return process.env.ZDF_OUTPUT_DIR ?? OUTPUT_DIR;
+  return getOutputDirOverride() ?? process.env.ZDF_OUTPUT_DIR ?? OUTPUT_DIR;
 }
 
 /**
- * Returns the effective output directory (honors ZDF_OUTPUT_DIR override).
+ * Returns the effective output directory (honors the --output-dir / ZDF_OUTPUT_DIR overrides).
  * Use this for generic/bare directory references in user-facing messages
  * where a specific resource path via resolveFilePath() doesn't apply
  * (e.g. help text with a placeholder name, or a batch-completion summary).
@@ -144,6 +150,22 @@ export function readResourceFileByIdOrName(resourceType: string, idOrName: strin
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Path counterpart of `readResourceFileByIdOrName`: the on-disk path of the resource file named
+ * `idOrName` (exact filename), else of the file whose stored id / any `_zdf` id matches it
+ * (natural-keyed resources). Returns `undefined` (never throws) when nothing matches or `idOrName`
+ * is not a valid filename segment. Used by `create … --map-to` to locate the snapshot to annotate.
+ */
+export function resolveResourceFilePathByIdOrName(resourceType: string, idOrName: string): string | undefined {
+  try {
+    const direct = resourcePath(resourceType, idOrName);
+    if (existsSync(direct)) return direct;
+  } catch {
+    return undefined; // not a safe path segment (e.g. contains '/') — cannot name a resource file
+  }
+  return findByStoredId(resourceType, idOrName) ?? undefined;
 }
 
 export function writeResourceFile(resourceType: string, id: string, data: unknown, ext = 'json'): string {

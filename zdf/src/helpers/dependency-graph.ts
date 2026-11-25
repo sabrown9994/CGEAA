@@ -1,12 +1,16 @@
 import { reasonText } from './reason-text.js';
 import { apiGet, apiQuery } from '../api/client.js';
-import { writeResourceFile, deleteResourceFile } from './file-io.js';
+import { writeResourceFile, deleteResourceFile, readResourceFileIfExists, resolveFilePath } from './file-io.js';
 import { output } from './output.js';
 import { assertReadSuccess } from './zuora-response.js';
 import { startProgress, updateProgress, stopProgress } from './progress.js';
-import { setEnvEntry, activeEnvName, mergeExistingEnvMap } from './env-map.js';
+import { setEnvEntry, activeEnvName, mergeExistingEnvMap, ENV_MAP_KEY } from './env-map.js';
 import { crossTenantKeyValue } from './upsert.js';
-import { CROSS_TENANT, recordId } from './resource-registry.js';
+import { CROSS_TENANT, recordId, fileNameFor } from './resource-registry.js';
+import { getForceOverwrite } from './snapshot-options.js';
+
+// `--force` (global option) — set per invocation by runCommand. See snapshot-options.ts.
+export { setForceOverwrite, getForceOverwrite } from './snapshot-options.js';
 
 let noDependency = false;
 export function setNoDependency(flag: boolean): void { noDependency = flag; }
@@ -105,6 +109,51 @@ export function getMaxItems(): number {
 
 type Action = 'pull' | 'push' | 'delete';
 
+// The action of the current TOP-LEVEL resolveAndSync. The pull overwrite guard keys on this rather
+// than the per-node action: a push/delete re-sync traverses its children with action 'pull' too
+// (e.g. a memo push re-fetches its parent account), and those re-fetches deliberately rewrite local
+// files from the active tenant (the cross-tenant push flow) — they must stay unguarded.
+let topLevelAction: Action | null = null;
+
+/** Thrown by the pull overwrite guard. A top-level pull rethrows it (normal command failure, exit
+ * 1); a traversal child's refusal is recorded as a dependency failure like any other child error. */
+class OverwriteRefusedError extends Error {}
+
+/**
+ * AC-6 pull overwrite guard (FINT-17214 G6). Pulling a cross-tenant resource writes it under its
+ * natural-key filename, and natural keys (invoice/memo numbers, account numbers) can coincide across
+ * tenants — so a StagingUAT pull can silently replace a Production snapshot's content (only `_zdf`
+ * accumulates). Refuses when the existing file at the write path holds ANOTHER env's data: it has a
+ * `_zdf` map, its own id equals `_zdf[X].id` for some env X ≠ active, and it has no `_zdf[active]`
+ * entry. Files without `_zdf` (hand-made / pre-existing), same-env re-pulls, and files already
+ * mapped into the active env (e.g. re-fetched by a cross-tenant push) are never blocked. `--force`
+ * proceeds with a warning.
+ */
+function guardForeignSnapshot(resource: string, id: string, record: Record<string, unknown>, active: string): void {
+  const fileName = fileNameFor(resource, id, record);
+  const existing = readResourceFileIfExists(resource, fileName);
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) return;
+  const map = (existing as Record<string, unknown>)[ENV_MAP_KEY];
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+  const envMap = map as Record<string, unknown>;
+  if (envMap[active] !== undefined && envMap[active] !== null) return;
+  const ownId = recordId(existing as Record<string, unknown>);
+  if (!ownId) return;
+  const holder = Object.keys(envMap).find((env) => {
+    const entry = envMap[env];
+    return env !== active && !!entry && typeof entry === 'object' && (entry as Record<string, unknown>)['id'] === ownId;
+  });
+  if (!holder) return;
+  const path = resolveFilePath(resource, fileName);
+  if (getForceOverwrite()) {
+    output.warn(`--force: ${path} previously held ${holder} data; overwriting it with ${active} data (its ${ENV_MAP_KEY} entries are kept).`);
+    return;
+  }
+  throw new OverwriteRefusedError(
+    `${path} holds ${holder} data; pulling from ${active} would overwrite it. Use --output-dir <path> or --force.`
+  );
+}
+
 interface ResourceRecord extends Record<string, unknown> {
   success?: boolean;
 }
@@ -194,7 +243,9 @@ async function fetchAndWrite(resource: string, id: string, parent?: Parent): Pro
     // AFTER sub-items are embedded and BEFORE writing, and must never affect the natural-key
     // filename (fileNameFor reads only NATURAL_KEY fields, never `_zdf`).
     if (resource in CROSS_TENANT) {
-      const withActive = setEnvEntry(record, activeEnvName(), {
+      const active = activeEnvName();
+      if (topLevelAction === 'pull') guardForeignSnapshot(resource, id, record, active);
+      const withActive = setEnvEntry(record, active, {
         id: recordId(record) ?? id,
         key: crossTenantKeyValue(resource, record),
       }) as ResourceRecord;
@@ -210,6 +261,8 @@ async function fetchAndWrite(resource: string, id: string, parent?: Parent): Pro
     if (parent === undefined) lastPulledPath = writtenPath;
     return record;
   } catch (err: unknown) {
+    // A top-level pull refusal is the command's failure, not a fetch problem — surface it as is.
+    if (err instanceof OverwriteRefusedError && parent === undefined) throw err;
     const status = (err as { statusCode?: number }).statusCode;
     if (status === 404) {
       deleteResourceFile(resource, id);
@@ -244,7 +297,7 @@ export async function resolveAndSync(
   // A call with no parent is the top-level request (command actions always call it this way).
   // Reset the per-pull failure collector on entry and flush the consolidated warning on exit.
   const isTopLevel = parent === undefined;
-  if (isTopLevel) { dependencyFailures = []; lastPulledPath = null; }
+  if (isTopLevel) { dependencyFailures = []; lastPulledPath = null; topLevelAction = action; }
 
   const key = `${resource}:${id}`;
   if (visited.has(key)) return false;

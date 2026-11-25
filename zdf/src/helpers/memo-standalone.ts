@@ -20,6 +20,7 @@ import { assertSuccess, assertReadSuccess, ZuoraWriteResponse, ZuoraReadResponse
 import { stripEnvMap, activeEnvName, getEnvEntry, setEnvEntry, carryForwardEnvMap, EnvMap, ENV_MAP_KEY } from './env-map.js';
 import { crossTenantKeyValue } from './upsert.js';
 import { reasonText } from './reason-text.js';
+import { applyMapTo, PreparedMapTo } from './memo-map-to.js';
 
 export type MemoKind = 'debit-memo' | 'credit-memo';
 type Rec = Record<string, unknown>;
@@ -326,7 +327,8 @@ function recordMapping(kind: MemoKind, name: string, file: string | undefined, r
 export async function createStandaloneMemo(
   kind: MemoKind,
   name: string,
-  opts: { file?: string; account: string; autoPay?: boolean; post?: boolean }
+  opts: { file?: string; account: string; autoPay?: boolean; post?: boolean },
+  mapTo?: PreparedMapTo
 ): Promise<void> {
   const raw: unknown = opts.file ? JSON.parse(readFileSync(opts.file, 'utf-8')) : readResourceFile(kind, name);
   if (!isObj(raw)) throw new Error(`The ${kind} body must be a JSON object.`);
@@ -374,6 +376,8 @@ export async function createStandaloneMemo(
   }
   const key = (memo && crossTenantKeyValue(kind, memo)) ?? crossTenantKeyValue(kind, res) ?? null;
   recordMapping(kind, name, opts.file, raw, priorMap, id, key);
+  // --map-to (AC-6): link a named snapshot too — before the read-back throw below (the memo exists).
+  applyMapTo(kind, mapTo, id, key);
   if (!memo) {
     throw new Error(
       `${title(kind)} ${key ?? id} WAS created (id ${id}), but reading it back failed: ${reasonText(readErr)}. ` +

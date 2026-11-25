@@ -11,6 +11,7 @@ import {
   MAX_TRAVERSAL_NODES,
   FETCH_ALL_ITEMS_MAX,
 } from './dependency-graph.js';
+import { setOutputDirOverride, setForceOverwrite } from './snapshot-options.js';
 import type { ZuoraErrorResponse } from '../types.js';
 
 export function runCommand(program: Command, fn: () => Promise<void>): () => Promise<void> {
@@ -23,6 +24,13 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
     // Unconditional (undefined when absent) so a prior invocation's version never leaks.
     setZuoraVersion(opts.zuoraVersion as string | undefined);
     setNoDependency(noDep);
+    // Unconditional for the same leak-prevention reason. Imported from snapshot-options.ts (also
+    // re-exported by file-io.ts / dependency-graph.ts) so command tests that factory-mock those
+    // modules don't need new mock entries.
+    const outputDirOpt = opts.outputDir as string | undefined;
+    const blankOutputDir = outputDirOpt !== undefined && !outputDirOpt.trim();
+    setOutputDirOverride(blankOutputDir ? undefined : outputDirOpt);
+    setForceOverwrite(opts.force === true);
 
     if (noCaps) {
       output.warn(
@@ -46,6 +54,7 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
     }
 
     try {
+      if (blankOutputDir) throw new Error('--output-dir must not be blank.');
       const env = getActiveEnv();
       const invoked = getInvokedCommand();
       const assumeYes = opts.yes === true || process.env.ZDF_ASSUME_YES === 'true';

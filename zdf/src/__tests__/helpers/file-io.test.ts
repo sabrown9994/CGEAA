@@ -6,9 +6,14 @@ import os from 'os';
 const testOutputDir = join(os.tmpdir(), `zdf-fileio-test-${Date.now()}`);
 process.env.ZDF_OUTPUT_DIR = testOutputDir;
 
-import { readResourceFile, writeResourceFile, renameResourceFile, resolveFilePath, deleteResourceFile, readResourceFileByIdOrName } from '../../helpers/file-io.js';
+import { readResourceFile, writeResourceFile, renameResourceFile, resolveFilePath, deleteResourceFile, readResourceFileByIdOrName, setOutputDirOverride, getOutputDir, resolveResourceFilePathByIdOrName } from '../../helpers/file-io.js';
+import { OUTPUT_DIR } from '../../constants.js';
 
-afterEach(() => { if (existsSync(testOutputDir)) rmSync(testOutputDir, { recursive: true }); });
+afterEach(() => {
+  setOutputDirOverride(undefined);
+  process.env.ZDF_OUTPUT_DIR = testOutputDir;
+  if (existsSync(testOutputDir)) rmSync(testOutputDir, { recursive: true });
+});
 
 describe('natural-key file naming round-trip (account, keyed by accountNumber)', () => {
   const record = { basicInfo: { id: 'internal-id-1', accountNumber: 'ACG00099' }, name: 'Acme' };
@@ -109,5 +114,52 @@ describe('resolveFilePath', () => {
   it('resolves correct path for sql extension', () => {
     const p = resolveFilePath('data-query', 'my-query', 'sql');
     expect(p).toBe(join(testOutputDir, 'data-queries', 'my-query.sql'));
+  });
+});
+
+describe('setOutputDirOverride / getOutputDir precedence (AC-6 --output-dir)', () => {
+  it('override wins over ZDF_OUTPUT_DIR, which wins over the default', () => {
+    expect(getOutputDir()).toBe(testOutputDir); // env
+    setOutputDirOverride('/tmp/zdf-override-x');
+    expect(getOutputDir()).toBe('/tmp/zdf-override-x'); // override beats env
+    setOutputDirOverride(undefined);
+    expect(getOutputDir()).toBe(testOutputDir); // cleared -> env again
+    delete process.env.ZDF_OUTPUT_DIR;
+    expect(getOutputDir()).toBe(OUTPUT_DIR); // default
+  });
+
+  it('every reader/writer follows the override (write, read, resolveFilePath)', () => {
+    const alt = join(os.tmpdir(), `zdf-fileio-override-${Date.now()}`);
+    try {
+      setOutputDirOverride(alt);
+      const p = writeResourceFile('invoice', 'i-1', { id: 'i-1', invoiceNumber: 'INV-9' });
+      expect(p).toBe(join(alt, 'invoices', 'INV-9.json'));
+      expect(existsSync(join(testOutputDir, 'invoices', 'INV-9.json'))).toBe(false);
+      expect(readResourceFile('invoice', 'i-1')).toMatchObject({ invoiceNumber: 'INV-9' });
+      expect(resolveFilePath('invoice', 'INV-9')).toBe(join(alt, 'invoices', 'INV-9.json'));
+    } finally {
+      rmSync(alt, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('resolveResourceFilePathByIdOrName', () => {
+  const memo = { id: 'dm-internal-1', number: 'DM-1', _zdf: { Production: { id: 'dm-internal-1', key: 'DM-1' } } };
+
+  it('returns the direct natural-key path when it exists', () => {
+    writeResourceFile('debit-memo', 'dm-internal-1', memo);
+    expect(resolveResourceFilePathByIdOrName('debit-memo', 'DM-1')).toBe(join(testOutputDir, 'debit-memos', 'DM-1.json'));
+  });
+
+  it('falls back to the stored-id scan (own id or any _zdf id)', () => {
+    writeResourceFile('debit-memo', 'dm-internal-1', memo);
+    expect(resolveResourceFilePathByIdOrName('debit-memo', 'dm-internal-1')).toBe(join(testOutputDir, 'debit-memos', 'DM-1.json'));
+  });
+
+  it('returns undefined (never throws) for no match or a value that is not a safe filename segment', () => {
+    writeResourceFile('debit-memo', 'dm-internal-1', memo);
+    expect(resolveResourceFilePathByIdOrName('debit-memo', 'DM-404')).toBeUndefined();
+    expect(resolveResourceFilePathByIdOrName('debit-memo', '../etc/passwd')).toBeUndefined();
+    expect(resolveResourceFilePathByIdOrName('debit-memo', '')).toBeUndefined();
   });
 });

@@ -1,7 +1,7 @@
 import { Command, Option } from 'commander';
 import { readFileSync } from 'fs';
 import { apiGet, apiPost, apiPut, apiDelete } from '../api/client.js';
-import { readResourceFile, readResourceFileByIdOrName, renameResourceFile, resolveFilePath, getOutputDir, writeResourceFile } from '../helpers/file-io.js';
+import { readResourceFile, readResourceFileByIdOrName, renameResourceFile, resolveFilePath, getOutputDir, writeResourceFile, resolveResourceFilePathByIdOrName } from '../helpers/file-io.js';
 import { output } from '../helpers/output.js';
 import { runCommand } from '../helpers/command-runner.js';
 import { assertSuccess, assertReadSuccess, ZuoraWriteResponse } from '../helpers/zuora-response.js';
@@ -12,6 +12,7 @@ import { stripEnvMap, activeEnvName, getEnvEntry, setEnvEntry } from '../helpers
 import { toMemoCreateBody } from '../helpers/create-shape.js';
 import { registerListMemos } from '../helpers/list-memos.js';
 import { resolveCreateMode, createStandaloneMemo } from '../helpers/memo-standalone.js';
+import { prepareMapTo, applyMapTo } from '../helpers/memo-map-to.js';
 import { getOrCreate, capturePriorEnvMap, carryForwardEnvMap, carryForwardEnvMapToFile, deleteStaleSourceFile } from '../helpers/upsert-command.js';
 
 const RESOURCE = 'credit-memo';
@@ -97,10 +98,20 @@ export function register(program: Command): void {
     // Hidden: registered only so a mistaken --auto-pay gets a clear 'debit memos only' error.
     .addOption(new Option('--auto-pay').hideHelp())
     .option('--post', 'with --account: create the memo Posted (autoPost true; default Draft so the engine-calculated tax can be reviewed)')
-    .action((name: string, opts: { file?: string; invoice?: string; account?: string; autoPay?: boolean; post?: boolean }) =>
+    .option('--map-to <resource-or-path>', 'after the create, record _zdf[<active env>] = {id, key} of the new credit memo onto this local snapshot (a file path, or a credit-memo number/id under the output dir) — links e.g. a Production snapshot to its replica; other env entries are kept')
+    .action((name: string, opts: { file?: string; invoice?: string; account?: string; autoPay?: boolean; post?: boolean; mapTo?: string }) =>
       runCommand(program, async () => {
-        if (resolveCreateMode(RESOURCE, opts) === 'account') {
-          await createStandaloneMemo(RESOURCE, name, { ...opts, account: opts.account as string });
+        const mode = resolveCreateMode(RESOURCE, opts);
+        // --map-to is resolved/validated BEFORE any network call. The standalone path always records
+        // the mapping in its body file; the invoice-scoped path only in the default file (not -f).
+        const mapTo = opts.mapTo === undefined ? undefined : prepareMapTo(
+          RESOURCE, opts.mapTo,
+          opts.file ?? resolveResourceFilePathByIdOrName(RESOURCE, name),
+          mode === 'account' || !opts.file,
+        );
+        if (mode === 'account') {
+          const { mapTo: _m, ...flags } = opts;
+          await createStandaloneMemo(RESOURCE, name, { ...flags, account: opts.account as string }, mapTo);
           return;
         }
         const body: unknown = opts.file
@@ -121,6 +132,7 @@ export function register(program: Command): void {
           writeResourceFile(RESOURCE, name, fileRecord);
           renameResourceFile(RESOURCE, name, res.id);
         }
+        applyMapTo(RESOURCE, mapTo, res.id, crossTenantKeyValue(RESOURCE, res as unknown as Record<string, unknown>) ?? null);
         output.success(`Credit memo created. Zuora ID: ${res.id}`);
       })()
     );

@@ -7,7 +7,7 @@ const mockDeleteFile = vi.hoisted(() => vi.fn());
 const mockReadFile = vi.hoisted(() => vi.fn((): unknown => { throw new Error('No file found.'); }));
 const mockReadFileIfExists = vi.hoisted(() => vi.fn((): unknown => undefined));
 vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiQuery: mockQuery, setDebug: vi.fn() }));
-vi.mock('../../helpers/file-io.js', () => ({ writeResourceFile: mockWrite, deleteResourceFile: mockDeleteFile, readResourceFile: mockReadFile, readResourceFileIfExists: mockReadFileIfExists }));
+vi.mock('../../helpers/file-io.js', () => ({ writeResourceFile: mockWrite, deleteResourceFile: mockDeleteFile, readResourceFile: mockReadFile, readResourceFileIfExists: mockReadFileIfExists, resolveFilePath: (r: string, n: string) => `out/${r}/${n}.json` }));
 vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: vi.fn() } }));
 vi.mock('../../auth/config.js', () => ({ getActiveEnv: () => ({ isProduction: false, name: 'sandbox' }) }));
 
@@ -18,11 +18,13 @@ import {
   FETCH_ALL_ITEMS_MAX,
   setMaxTraversalNodes,
   setMaxItems,
+  setForceOverwrite,
 } from '../../helpers/dependency-graph.js';
 import { output } from '../../helpers/output.js';
 
 beforeEach(() => { vi.clearAllMocks(); });
 afterEach(() => {
+  setForceOverwrite(false);
   setMaxTraversalNodes(MAX_TRAVERSAL_NODES);
   setMaxItems(FETCH_ALL_ITEMS_MAX);
 });
@@ -625,7 +627,10 @@ describe('resolveAndSync populates the cross-tenant _zdf env map on pull', () =>
     }));
   });
 
-  it('ACCUMULATES across envs: a file already carrying _zdf.prod ends up with BOTH _zdf.prod and _zdf.<activeEnv> after a re-fetch — even when the REAL cross-tenant internal id differs', async () => {
+  // AC-6: this used to be a plain 'pull'. A file whose own id is _zdf.prod.id (a prod snapshot) with
+  // no _zdf.<active> entry is exactly what the pull overwrite guard now refuses by default, so the
+  // accumulation contract is exercised on the push re-sync path (unguarded) and on a forced pull.
+  it('ACCUMULATES across envs: a file already carrying _zdf.prod ends up with BOTH _zdf.prod and _zdf.<activeEnv> after a (push) re-fetch — even when the REAL cross-tenant internal id differs', async () => {
     // The genuine cross-tenant case: same logical account, but a DIFFERENT internal id in this
     // tenant ('intqa-999' vs the prior tenant's 'prod-abc') — accountNumber ('ACG1') is the only
     // thing that's stable across tenants. The merge lookup must key on THAT, not on either id.
@@ -637,7 +642,7 @@ describe('resolveAndSync populates the cross-tenant _zdf env map on pull', () =>
       basicInfo: { id: 'intqa-999', accountNumber: 'ACG1' },
       success: true,
     });
-    await resolveAndSync('account', 'intqa-999', 'pull', new Set());
+    await resolveAndSync('account', 'intqa-999', 'push', new Set());
 
     // The merge lookup used the NATURAL-KEY filename ('ACG1'), NOT the fetch id ('intqa-999') —
     // this is the actual fix; the old id-keyed lookup would have missed the existing file.
@@ -648,6 +653,48 @@ describe('resolveAndSync populates the cross-tenant _zdf env map on pull', () =>
       prod: { id: 'prod-abc', key: 'ACG1-PROD' },
       sandbox: { id: 'intqa-999', key: 'ACG1' },
     });
+  });
+});
+
+describe('pull overwrite guard (AC-6) — fetchAndWrite', () => {
+  const prodFile = () => ({
+    basicInfo: { id: 'prod-abc', accountNumber: 'ACG1' },
+    _zdf: { prod: { id: 'prod-abc', key: 'ACG1' } },
+  });
+
+  it('top-level pull over another env\'s snapshot THROWS the exact refusal and writes nothing', async () => {
+    mockReadFileIfExists.mockReturnValueOnce(prodFile());
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).rejects.toThrow(
+      'out/account/ACG1.json holds prod data; pulling from sandbox would overwrite it. Use --output-dir <path> or --force.'
+    );
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('forced: proceeds, warns, and keeps the other env entry', async () => {
+    setForceOverwrite(true);
+    mockReadFileIfExists.mockReturnValue(prodFile());
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    mockQuery.mockResolvedValue([]);
+    await resolveAndSync('account', 'sbx-1', 'pull', new Set());
+    mockReadFileIfExists.mockReset(); mockReadFileIfExists.mockReturnValue(undefined);
+    const written = mockWrite.mock.calls.find(([r]) => r === 'account')?.[2] as Record<string, unknown>;
+    expect(written['_zdf']).toEqual({ prod: { id: 'prod-abc', key: 'ACG1' }, sandbox: { id: 'sbx-1', key: 'ACG1' } });
+    expect(output.warn).toHaveBeenCalledWith(expect.stringContaining('out/account/ACG1.json previously held prod data'));
+  });
+
+  it('not triggered when the file\'s own id does not match the other env\'s _zdf id', async () => {
+    mockReadFileIfExists.mockReturnValueOnce({ basicInfo: { id: 'something-else', accountNumber: 'ACG1' }, _zdf: { prod: { id: 'prod-abc', key: 'ACG1' } } });
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    mockQuery.mockResolvedValue([]);
+    await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).resolves.toBe(true);
+  });
+
+  it('not applied to non-cross-tenant resources (contact)', async () => {
+    mockReadFileIfExists.mockReturnValue({ id: 'prod-c', _zdf: { prod: { id: 'prod-c', key: null } } });
+    mockGet.mockResolvedValueOnce({ id: 'CON-001', success: true });
+    await expect(resolveAndSync('contact', 'CON-001', 'pull', new Set())).resolves.toBe(true);
+    mockReadFileIfExists.mockReset(); mockReadFileIfExists.mockReturnValue(undefined);
   });
 });
 
