@@ -26,6 +26,15 @@ describe('waitForBillRun', () => {
     expect(await waitForBillRun('x', { intervalMs: 1 })).toMatchObject({ status: s });
     expect(mockGet).toHaveBeenCalledTimes(1);
   });
+  it('survives one transient poll failure', async () => {
+    mockGet.mockRejectedValueOnce(new Error('503')).mockResolvedValueOnce({ status: 'Completed' });
+    expect(await waitForBillRun('x', { intervalMs: 1, retryDelayMs: 1 })).toMatchObject({ status: 'Completed' });
+  });
+  it('throws naming the bill run after four consecutive failures', async () => {
+    mockGet.mockRejectedValue(new Error('503'));
+    await expect(waitForBillRun('brid-7', { intervalMs: 1, retryDelayMs: 1 })).rejects.toThrow(/brid-7.*created/s);
+    expect(mockGet).toHaveBeenCalledTimes(4);
+  });
   it('on timeout returns last record and warns', async () => {
     mockGet.mockResolvedValue({ status: 'Pending' });
     const r = await waitForBillRun('x', { intervalMs: 1, timeoutMs: 5 });
@@ -42,7 +51,7 @@ describe('listBillRunDocuments', () => {
       return { debitmemos: [
         { id: 'd1', memoNumber: 'DM1', sourceId: 'BR-1', sourceType: 'BillRun' },
         { id: 'd2', memoNumber: 'DM2', sourceId: 'OTHER' },
-        { id: 'd3', memoNumber: 'DM3', sourceId: 'BR-1', sourceType: 'Subscription' },
+        { id: 'd4', memoNumber: 'DM4' },
       ] };
     });
     const r = await listBillRunDocuments('brid', 'BR-1');
@@ -50,5 +59,31 @@ describe('listBillRunDocuments', () => {
     expect(r.creditMemos).toEqual([{ id: 'c1', number: 'CM1' }]);
     expect(r.debitMemos).toEqual([{ id: 'd1', number: 'DM1' }]);
     expect(mockGet).toHaveBeenCalledWith(expect.stringContaining('/v1/debit-memos?sourceId=BR-1'));
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    expect(mockWarn).toHaveBeenCalledWith(expect.stringMatching(/1 debit memos had no sourceId/));
+  });
+});
+
+describe('listBillRunDocuments pagination', () => {
+  it('returns rows from a two-page credit-memo response', async () => {
+    mockQuery.mockResolvedValue([]);
+    mockGet.mockImplementation(async (u: string) => {
+      if (u.includes('page=2')) return { creditMemos: [{ id: 'c2', memoNumber: 'CM2' }] };
+      if (u.startsWith('/v1/credit-memos')) return { creditMemos: [{ id: 'c1', memoNumber: 'CM1' }], nextPage: 'https://x/v1/credit-memos?page=2' };
+      return { debitMemos: [] };
+    });
+    const r = await listBillRunDocuments('brid', 'BR-1');
+    expect(r.creditMemos.map((c) => c.number)).toEqual(['CM1', 'CM2']);
+    expect(mockWarn).not.toHaveBeenCalled();
+  });
+  it('warns when lookup is truncated by the page cap', async () => {
+    mockQuery.mockResolvedValue([]);
+    let n = 0;
+    mockGet.mockImplementation(async (u: string) => {
+      if (u.startsWith('/v1/credit-memos')) { n += 1; return { creditMemos: [{ id: `c${n}`, memoNumber: `CM${n}` }], nextPage: `/v1/credit-memos?page=${n + 1}` }; }
+      return { debitMemos: [] };
+    });
+    await listBillRunDocuments('brid', 'BR-1');
+    expect(mockWarn).toHaveBeenCalledWith(expect.stringMatching(/truncated.*incomplete/));
   });
 });

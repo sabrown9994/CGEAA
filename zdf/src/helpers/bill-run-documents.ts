@@ -1,5 +1,7 @@
 import { apiGet, apiQuery } from '../api/client.js';
 import { output } from './output.js';
+import { reasonText } from './reason-text.js';
+import { getMaxItems } from './dependency-graph.js';
 
 export type DocRef = { id: string; number: string };
 type Rec = Record<string, unknown>;
@@ -9,20 +11,38 @@ const DEFAULT_INTERVAL_MS = 3000;
 const DEFAULT_TIMEOUT_MS = 600000;
 const MAX_DEBIT_PAGES = 10;
 
+export const isTerminalStatus = (s: unknown): boolean => TERMINAL.has(String(s ?? '').toLowerCase());
+const MAX_POLL_FAILURES = 3;
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /** Polls GET /v1/bill-runs/{id} until a terminal status; on timeout returns the last record with a warning. */
 export async function waitForBillRun(
   billRunId: string,
-  opts: { intervalMs?: number; timeoutMs?: number } = {}
+  opts: { intervalMs?: number; timeoutMs?: number; retryDelayMs?: number } = {}
 ): Promise<Record<string, unknown>> {
   const intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const started = Date.now();
+  const retryDelayMs = opts.retryDelayMs ?? 1000;
   let last: Rec = {};
+  let failures = 0;
   for (;;) {
-    last = (await apiGet<Rec>(`/v1/bill-runs/${encodeURIComponent(billRunId)}`)) ?? {};
-    if (TERMINAL.has(String(last['status'] ?? '').toLowerCase())) return last;
+    try {
+      last = (await apiGet<Rec>(`/v1/bill-runs/${encodeURIComponent(billRunId)}`)) ?? {};
+      failures = 0;
+    } catch (err) {
+      failures += 1;
+      if (failures > MAX_POLL_FAILURES) {
+        const num = last['billRunNumber'] ? ` (${String(last['billRunNumber'])})` : '';
+        throw new Error(
+          `Lost contact with bill run ${billRunId}${num} after ${failures} consecutive poll failures: ${reasonText(err)}. ` +
+          'The bill run was created and is still running or has completed in Zuora; check its status there.'
+        );
+      }
+      await sleep(retryDelayMs);
+      continue;
+    }
+    if (isTerminalStatus(last['status'])) return last;
     if (Date.now() - started + intervalMs > timeoutMs) {
       output.warn(`Timed out after ${timeoutMs}ms waiting for bill run ${billRunId} (last status: ${String(last['status'] ?? 'unknown')}).`);
       return last;
@@ -58,28 +78,61 @@ export async function listBillRunDocuments(
   const invRows = await apiQuery<Rec>(`SELECT Id, InvoiceNumber FROM Invoice WHERE BillRunId = '${billRunId}'`);
   const invoices = (invRows ?? []).map((r) => toRef(r, ['InvoiceNumber', 'invoiceNumber']));
 
-  const cmRes = await apiGet<Rec>(`/v1/credit-memos?sourceId=${encodeURIComponent(source)}`);
-  const creditMemos = listByKey(cmRes, 'creditMemos').map((r) => toRef(r, ['memoNumber', 'number']));
+  // Credit memos: same bounded pagination as debit memos.
+  let truncated = false;
+  const cm = await fetchPaged(`/v1/credit-memos?sourceId=${encodeURIComponent(source)}&pageSize=40`, 'creditMemos', () => true);
+  truncated = cm.truncated;
+  const creditMemos = cm.rows.map((r) => toRef(r, ['memoNumber', 'number']));
 
   // The ZOQL `DebitMemo WHERE BillRunId` is rejected by intQA (INVALID_TYPE), so use the REST list.
-  // The server may ignore sourceId, so also filter client-side. Real endpoint behavior (param
-  // support, list-key casing, sourceType values) is verified live in Task 13.
-  const debitMemos: DocRef[] = [];
+  // The server may ignore sourceId, so require a POSITIVE client-side match: sourceId must equal the
+  // bill-run number or id (memos without a sourceId are NOT attributed, and a single warning is
+  // emitted). Real endpoint behavior (param support, list-key casing) is verified live in Task 13.
+  let noSource = 0;
+  const dm = await fetchPaged(`/v1/debit-memos?sourceId=${encodeURIComponent(source)}&pageSize=40`, 'debitMemos', (m) => {
+    const sid = m['sourceId'];
+    if (sid === undefined || sid === null || sid === '') { noSource += 1; return false; }
+    return sid === source || sid === billRunId;
+  });
+  truncated = truncated || dm.truncated;
+  const debitMemos = dm.rows.map((m) => toRef(m, ['memoNumber', 'number']));
+  if (noSource > 0) {
+    output.warn(`${noSource} debit memos had no sourceId and were not attributed to this bill run — verify in Zuora`);
+  }
+  if (truncated) {
+    output.warn(`Bill run ${source}: document lookup was truncated (page/item cap reached); counts may be incomplete.`);
+  }
+  return { invoices, creditMemos, debitMemos };
+}
+
+/** Bounded paginated list read: follows nextPage with a visited-set guard, page cap and getMaxItems. */
+async function fetchPaged(
+  firstUrl: string,
+  listKey: string,
+  accept: (r: Rec) => boolean
+): Promise<{ rows: Rec[]; truncated: boolean }> {
+  const rows: Rec[] = [];
   const seen = new Set<string>();
-  let url: string | undefined = `/v1/debit-memos?sourceId=${encodeURIComponent(source)}&pageSize=40`;
-  for (let pages = 0; url && pages < MAX_DEBIT_PAGES && !seen.has(url); pages++) {
+  const max = getMaxItems();
+  let scanned = 0;
+  let truncated = false;
+  let url: string | undefined = firstUrl;
+  let pages = 0;
+  while (url) {
+    if (seen.has(url)) break;
+    if (pages >= MAX_DEBIT_PAGES) { truncated = true; break; }
     seen.add(url);
+    pages += 1;
     const res: Rec = await apiGet<Rec>(url);
-    const page = listByKey(res, 'debitMemos');
-    for (const m of page) {
-      const sid = m['sourceId'];
-      if (sid !== undefined && sid !== null && sid !== source && sid !== billRunId) continue;
-      const st = m['sourceType'];
-      if (st !== undefined && st !== null && String(st).toLowerCase() !== 'billrun') continue;
-      debitMemos.push(toRef(m, ['memoNumber', 'number']));
+    const page = listByKey(res, listKey);
+    for (const r of page) {
+      if (scanned >= max) { truncated = true; break; }
+      scanned += 1;
+      if (accept(r)) rows.push(r);
     }
+    if (truncated) break;
     const next = res?.['nextPage'] as string | undefined;
     url = next && page.length > 0 ? toRelative(next) : undefined;
   }
-  return { invoices, creditMemos, debitMemos };
+  return { rows, truncated };
 }

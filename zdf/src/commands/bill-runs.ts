@@ -5,7 +5,7 @@ import { readResourceFile, renameResourceFile, resolveFilePath, getOutputDir } f
 import { output } from '../helpers/output.js';
 import { runCommand } from '../helpers/command-runner.js';
 import { assertSuccess, ZuoraWriteResponse } from '../helpers/zuora-response.js';
-import { waitForBillRun, listBillRunDocuments, type DocRef } from '../helpers/bill-run-documents.js';
+import { waitForBillRun, isTerminalStatus, listBillRunDocuments, type DocRef } from '../helpers/bill-run-documents.js';
 import { reasonText } from '../helpers/reason-text.js';
 import { resolveAndSync, getLastPulledPath } from '../helpers/dependency-graph.js';
 
@@ -64,12 +64,19 @@ export function register(program: Command): void {
         const docs = await listBillRunDocuments(res.id, number === res.id ? undefined : number);
         const fmt = (label: string, d: DocRef[]) =>
           `${d.length} ${label}(s)${d.length ? `: ${d.map((x) => x.number || x.id).join(', ')}` : ''}`;
-        if (!docs.invoices.length && !docs.creditMemos.length && !docs.debitMemos.length) {
+        const settled = isTerminalStatus(status);
+        if (!settled) {
+          output.warn(
+            `Bill run ${number} was still ${status || 'unknown'} when waiting stopped; document counts may be incomplete. ` +
+            `Re-check later with \`list credit-memos --account … --source-id ${number}\`.`
+          );
+        }
+        if (settled && !docs.invoices.length && !docs.creditMemos.length && !docs.debitMemos.length) {
           const target = (body as { targetDate?: string } | null)?.targetDate ?? 'unspecified';
           output.warn(`Bill run ${number} generated no documents (target date ${target})`);
           return;
         }
-        output.success(`Bill run ${number} (${status || 'unknown'}) generated:`);
+        output.success(`Bill run ${number} (${status || 'unknown'}) generated${settled ? '' : ' (partial)'}:`);
         output.success(fmt('invoice', docs.invoices));
         output.success(fmt('credit memo', docs.creditMemos));
         output.success(fmt('debit memo', docs.debitMemos));

@@ -27,7 +27,7 @@ vi.mock('../../helpers/dependency-graph.js', () => ({
 
 const mockWait = vi.hoisted(() => vi.fn());
 const mockList = vi.hoisted(() => vi.fn());
-vi.mock('../../helpers/bill-run-documents.js', () => ({ waitForBillRun: mockWait, listBillRunDocuments: mockList }));
+vi.mock('../../helpers/bill-run-documents.js', () => ({ isTerminalStatus: (x: unknown) => ['completed','posted','error','canceled','cancelled'].includes(String(x).toLowerCase()), waitForBillRun: mockWait, listBillRunDocuments: mockList }));
 const mockSuccess = vi.hoisted(() => vi.fn());
 
 const mockWrite = vi.hoisted(() => vi.fn());
@@ -122,6 +122,15 @@ describe('zdf create bill-run (wait + report)', () => {
     mockList.mockResolvedValue({ invoices: [], creditMemos: [], debitMemos: [] });
     await run();
     expect(mockWarn).toHaveBeenCalledWith('Bill run BR-9 generated no documents (target date 2026-01-31)');
+  });
+
+  it('timeout (non-terminal): no zero-doc warning, prints still-running warning', async () => {
+    mockWait.mockResolvedValue({ status: 'Processing', billRunNumber: 'BR-9' });
+    mockList.mockResolvedValue({ invoices: [], creditMemos: [], debitMemos: [] });
+    await run();
+    const w = mockWarn.mock.calls.map((c) => String(c[0]));
+    expect(w.some((m) => /generated no documents/.test(m))).toBe(false);
+    expect(w.some((m) => /still Processing when waiting stopped.*BR-9/.test(m))).toBe(true);
   });
 
   it('throws with the run error text when status is Error', async () => {
