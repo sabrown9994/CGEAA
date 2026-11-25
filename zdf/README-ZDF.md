@@ -829,8 +829,11 @@ so there is no `push`.
 **Limitations:**
 - `create data-query <name> [-f <file.sql>] [--format JSON|CSV]` reads a `.sql` file, submits it, polls until
   the job finishes, **downloads the result** and writes it to `data-queries/<jobId>.jsonl` (JSON lines) or
-  `.csv`, printing the row count. Only SELECT statements are accepted (rejected client-side before any
-  request). A failed job prints the server's `errorMessage`.
+  `.csv`, printing the row count. Only a single SELECT (or `WITH … SELECT`) statement is accepted; rejected
+  client-side before any request: a non-SELECT start, more SQL after a `;`, or a whole-word DML/DDL keyword
+  (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `MERGE`, `GRANT`, `REVOKE`, `EXEC`,
+  `EXECUTE`, `CALL`) outside string literals / quoted identifiers / comments (`deleted_at` is fine). A failed
+  job prints the server's `errorMessage`.
 - **Presigned URL is redacted.** The job JSON written to disk (and `--debug` output) has the presigned
   `dataFile` URL replaced by `<redacted>` — it carries temporary AWS credentials. The result file itself
   can still contain tenant data; the CLI warns when its folder is not git-ignored. Do not commit it.

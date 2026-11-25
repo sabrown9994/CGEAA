@@ -16,8 +16,59 @@ const ENDPOINT = '/query/jobs';
 const POLL_INTERVAL_MS = 3000;
 const MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024;
 
-/** Strip leading whitespace and SQL comments (-- line, /* block *\/), then require SELECT or WITH. */
-function assertSelectOnly(sql: string): void {
+const DML_DDL_KEYWORDS = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|MERGE|GRANT|REVOKE|EXEC|EXECUTE|CALL)\b/i;
+
+/**
+ * Returns `sql` with every string literal ('…', `''` escapes), double-quoted identifier ("…", `""`
+ * escapes), `--` line comment and block comment replaced by a space, so later checks only see SQL
+ * code. Throws on an unterminated literal / identifier / block comment (it could hide anything).
+ * Backticks are NOT treated as quoting (the engine may not), so their contents stay visible.
+ */
+function codeOnly(sql: string): string {
+  let out = '';
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i];
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      for (;;) {
+        if (j >= sql.length) throw new Error('Data query SQL has an unterminated quoted string or identifier.');
+        if (sql[j] === c) {
+          if (sql[j + 1] === c) { j += 2; continue; }
+          break;
+        }
+        j += 1;
+      }
+      out += ' ';
+      i = j + 1;
+    } else if (c === '-' && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i);
+      out += ' ';
+      i = nl === -1 ? sql.length : nl;
+    } else if (c === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      if (end === -1) throw new Error('Data query SQL has an unterminated /* comment.');
+      out += ' ';
+      i = end + 2;
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * The "read-only, no production confirmation" exemption for `create data-query` rests on this, so
+ * it is not just a prefix check. Requires, before any HTTP call:
+ *   1. the first token (after leading whitespace / comments) is SELECT or WITH;
+ *   2. a single statement — a `;` may only be followed by whitespace / comments;
+ *   3. no whole-word DML/DDL keyword (INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, MERGE,
+ *      GRANT, REVOKE, EXEC, EXECUTE, CALL) anywhere outside string literals / quoted identifiers /
+ *      comments (so `WITH d AS (DELETE …) SELECT …` is refused, while `deleted_at` or a literal
+ *      'delete; me' is fine).
+ */
+export function assertSelectOnly(sql: string): void {
   let t = sql;
   for (;;) {
     const next = t.replace(/^\s+/, '').replace(/^--[^\n]*(\n|$)/, '').replace(/^\/\*[\s\S]*?\*\//, '');
@@ -26,6 +77,15 @@ function assertSelectOnly(sql: string): void {
   }
   if (!/^(select|with)\b/i.test(t)) {
     throw new Error('Only SELECT queries (optionally starting with WITH) are allowed for data-query jobs.');
+  }
+  const code = codeOnly(sql);
+  const semi = code.indexOf(';');
+  if (semi !== -1 && code.slice(semi + 1).trim() !== '') {
+    throw new Error('Only a single SELECT statement is allowed for data-query jobs (found more SQL after a ";").');
+  }
+  const kw = DML_DDL_KEYWORDS.exec(code);
+  if (kw) {
+    throw new Error(`Only read-only SELECT queries are allowed for data-query jobs (found "${kw[1].toUpperCase()}").`);
   }
 }
 
