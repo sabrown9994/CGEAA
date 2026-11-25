@@ -167,7 +167,7 @@ export function writeResourceFile(resourceType: string, id: string, data: unknow
 export function writeResourceFileAs(resourceType: string, fileName: string, data: unknown, ext = 'json'): string {
   const p = resourcePath(resourceType, fileName, ext);
   mkdirSync(dirname(p), { recursive: true });
-  const content = ext === 'sql' ? String(data) : JSON.stringify(data, null, 2);
+  const content = ext === 'json' ? JSON.stringify(data, null, 2) : String(data);
   writeFileSync(p, content, 'utf-8');
   return p;
 }

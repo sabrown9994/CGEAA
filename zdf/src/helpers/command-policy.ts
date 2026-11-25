@@ -34,7 +34,12 @@ export function classifyVerb(verb: string): VerbClass {
  * (entries are "<verb>:<resource>"). These skip the production write policy
  * and the active-environment announcement.
  */
-export const READ_ONLY_INVOCATIONS: Set<string> = new Set();
+export const READ_ONLY_INVOCATIONS: Set<string> = new Set([
+  // Policy decision (AC-7.5): `create data-query` only submits a SELECT (non-SELECT SQL is
+  // rejected client-side), so it mutates nothing in the tenant and needs no production
+  // confirmation. `delete data-query` stays a write (utility -> confirm).
+  'create:data-query',
+]);
 
 export function isWriteInvocation(verb: string, resource: string): boolean {
   return classifyVerb(verb) === 'write' && !READ_ONLY_INVOCATIONS.has(`${verb}:${resource}`);

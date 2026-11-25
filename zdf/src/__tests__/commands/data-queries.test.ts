@@ -10,11 +10,13 @@ vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiD
 const mockWrite = vi.hoisted(() => vi.fn());
 const mockRead = vi.hoisted(() => vi.fn());
 const mockRename = vi.hoisted(() => vi.fn());
-vi.mock('../../helpers/file-io.js', () => ({ writeResourceFile: mockWrite, readResourceFile: mockRead, renameResourceFile: mockRename, resolveFilePath: vi.fn((r: string, id: string) => `MOCK_OUTPUT/${r}/${id}.json`), getOutputDir: vi.fn(() => 'MOCK_OUTPUT') }));
+vi.mock('../../helpers/file-io.js', () => ({ writeResourceFile: mockWrite, writeResourceFileAs: vi.fn(() => 'MOCK_OUTPUT/data-queries/job-new.jsonl'), readResourceFile: mockRead, renameResourceFile: mockRename, resolveFilePath: vi.fn((r: string, id: string) => `MOCK_OUTPUT/${r}/${id}.json`), getOutputDir: vi.fn(() => 'MOCK_OUTPUT') }));
 
 vi.mock('../../helpers/production-guard.js', () => ({ confirmProduction: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('../../auth/config.js', () => ({ getActiveEnv: () => ({ isProduction: false, name: 'sandbox' }) }));
 
+vi.mock('axios', () => ({ default: { get: vi.fn().mockResolvedValue({ data: '{"id":"x"}\n' }) } }));
+vi.mock('child_process', () => ({ execFileSync: vi.fn() }));
 vi.mock('ora', () => ({ default: () => ({ start: () => ({ stop: vi.fn(), fail: vi.fn() }) }) }));
 
 import { register } from '../../commands/data-queries.js';
@@ -73,7 +75,7 @@ describe('zdf create data-query', () => {
       retries: 3,
       output: { target: 's3' },
     });
-    expect(mockWrite).toHaveBeenCalledWith('data-query', 'job-new', expect.objectContaining({ queryStatus: 'completed', dataFile: 'https://zuora.example/result.jsonl' }));
+    expect(mockWrite).toHaveBeenCalledWith('data-query', 'job-new', expect.objectContaining({ queryStatus: 'completed', dataFile: '<redacted>' }));
     expect(mockRename).not.toHaveBeenCalled();
   });
 });

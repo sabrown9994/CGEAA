@@ -126,10 +126,20 @@ describe('decideProductionPolicy', () => {
     expect(decision).toEqual({ action: 'confirm' });
   });
 
-  it('confirms create on a utility resource (data-query) in production', () => {
+  it('allows create data-query in production (read-only SELECT submission, AC-7.5)', () => {
     const decision = decideProductionPolicy({
       isProduction: true,
       verb: 'create',
+      resource: 'data-query',
+      allowProdFinancial: false,
+    });
+    expect(decision).toEqual({ action: 'allow' });
+  });
+
+  it('still confirms delete data-query in production (utility write)', () => {
+    const decision = decideProductionPolicy({
+      isProduction: true,
+      verb: 'delete',
       resource: 'data-query',
       allowProdFinancial: false,
     });
@@ -188,8 +198,8 @@ describe('READ_ONLY_INVOCATIONS / isWriteInvocation', () => {
     READ_ONLY_INVOCATIONS.delete('create:fake-readonly');
   });
 
-  it('starts empty', () => {
-    expect(READ_ONLY_INVOCATIONS.size).toBe(0);
+  it('contains only create:data-query by default', () => {
+    expect([...READ_ONLY_INVOCATIONS]).toEqual(['create:data-query']);
   });
 
   it('isWriteInvocation is true for write verbs and false for read verbs', () => {
