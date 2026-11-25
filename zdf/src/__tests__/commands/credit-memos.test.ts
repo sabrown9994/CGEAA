@@ -510,6 +510,24 @@ describe('zdf create credit-memo — flag matrix (fails before any network call)
     mockRead.mockReturnValue({ ...CM_BODY, taxItems: [] });
     return expectRejected(['--account', CM_ACCT], /Charge-based credit memos are always tax-calculated by the tax engine/);
   });
+  it('nested items[0].taxItems → rejected with the path', () => {
+    mockRead.mockReturnValue({ ...CM_BODY, items: [{ taxItems: [] }] });
+    return expectRejected(['--account', CM_ACCT], /always tax-calculated.*\(items\[0\]\.taxItems\)/);
+  });
+  it('creditMemoItems / read-only status → rejected', async () => {
+    mockRead.mockReturnValue({ ...CM_BODY, creditMemoItems: [] });
+    await expectRejected(['--account', CM_ACCT], /creditMemoItems belongs to the invoice-scoped create/);
+    mockRead.mockReturnValue({ ...CM_BODY, status: 'Draft' });
+    await expectRejected(['--account', CM_ACCT], /status is a read-only field/);
+  });
+  it('body autoPost:true without --post → rejected', () => {
+    mockRead.mockReturnValue({ ...CM_BODY, autoPost: true });
+    return expectRejected(['--account', CM_ACCT], /body sets autoPost:true; pass --post/);
+  });
+  it('duplicate guard: default file already mapped in the active env → rejected', () => {
+    mockRead.mockReturnValue({ ...CM_BODY, _zdf: { sandbox: { id: 'old-cm', key: 'CM00000001' } } });
+    return expectRejected(['--account', CM_ACCT], /already created in sandbox as CM00000001/);
+  });
   it('nested charges[0].taxAutoCalculation:false → rejected', () => {
     mockRead.mockReturnValue({ ...CM_BODY, charges: [{ ...CM_BODY.charges[0], taxAutoCalculation: false }] });
     return expectRejected(['--account', CM_ACCT], /always tax-calculated.*charges\[0\]/);

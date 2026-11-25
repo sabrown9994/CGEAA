@@ -118,12 +118,23 @@ describe('assertNoTaxOverrides', () => {
 
   it('rejects nested charges[i].taxItems and names the line', () => {
     const body = { charges: [{ chargeId: PRPC, memoItemAmount: 1 }, { chargeId: PRPC, memoItemAmount: 1, taxItems: [{ taxAmount: 0.4 }] }] };
-    expect(() => assertNoTaxOverrides('debit-memo', body)).toThrow(`${MSG_TOP} (charges[1])`);
+    expect(() => assertNoTaxOverrides('debit-memo', body)).toThrow(`${MSG_TOP} (charges[1].taxItems)`);
   });
 
   it('rejects nested charges[i].taxAutoCalculation:false', () => {
     const body = { charges: [{ chargeId: PRPC, memoItemAmount: 1, taxAutoCalculation: false }] };
-    expect(() => assertNoTaxOverrides('debit-memo', body)).toThrow(`${MSG_TOP} (charges[0])`);
+    expect(() => assertNoTaxOverrides('debit-memo', body)).toThrow(`${MSG_TOP} (charges[0].taxAutoCalculation)`);
+  });
+
+  it('rejects tax keys at ANY depth and reports the path (items[0].taxItems, deep objects)', () => {
+    expect(() => assertNoTaxOverrides('debit-memo', { items: [{ invoiceItemId: 'ii', taxItems: [] }] })).toThrow(`${MSG_TOP} (items[0].taxItems)`);
+    expect(() => assertNoTaxOverrides('debit-memo', { charges: [{ extra: { deeper: [{ taxAutoCalculation: true }] } }] }))
+      .toThrow(`${MSG_TOP} (charges[0].extra.deeper[0].taxAutoCalculation)`);
+    expect(() => assertNoTaxOverrides('debit-memo', { taxItems: [] })).toThrow(`${MSG_TOP} (taxItems)`);
+  });
+
+  it('does not walk _zdf or custom (__c) fields', () => {
+    expect(() => assertNoTaxOverrides('debit-memo', { _zdf: { sandbox: { taxItems: 1 } }, Note__c: { taxItems: 1 } })).not.toThrow();
   });
 
   it('uses "credit memos" for the credit-memo kind', () => {
@@ -150,8 +161,13 @@ describe('buildStandaloneBody', () => {
     });
   });
 
-  it('FINT-17214 04 body: its explicit autoPost:true is honored (body value wins over the false default)', () => {
-    const out = buildStandaloneBody('debit-memo', TICKET_04, { account: '8a3681c984ae21d60184bf7c78b1326f' });
+  it('FINT-17214 04 body (autoPost:true) now THROWS without --post', () => {
+    expect(() => buildStandaloneBody('debit-memo', TICKET_04, { account: '8a3681c984ae21d60184bf7c78b1326f' }))
+      .toThrow('body sets autoPost:true; pass --post to confirm posting immediately (default is Draft so tax can be reviewed first)');
+  });
+
+  it('FINT-17214 04 body passes with --post (flag confirms the body value)', () => {
+    const out = buildStandaloneBody('debit-memo', TICKET_04, { account: '8a3681c984ae21d60184bf7c78b1326f', post: true });
     expect(out['autoPost']).toBe(true);
     expect(out['autoPay']).toBe(false);
   });
@@ -170,9 +186,37 @@ describe('buildStandaloneBody', () => {
     expect(out['autoPay']).toBe(true);
   });
 
-  it('body autoPay:true is kept when --auto-pay is not passed', () => {
-    const out = buildStandaloneBody('debit-memo', { ...TICKET_PROD_05, autoPay: true }, { account: '8a3681c984ae21d60184bf7c78b1326f' });
+  it('body autoPay:true THROWS without --auto-pay; passes with it', () => {
+    expect(() => buildStandaloneBody('debit-memo', { ...TICKET_PROD_05, autoPay: true }, { account: '8a3681c984ae21d60184bf7c78b1326f' }))
+      .toThrow(/body sets autoPay:true; pass --auto-pay to confirm/);
+    const out = buildStandaloneBody('debit-memo', { ...TICKET_PROD_05, autoPay: true }, { account: '8a3681c984ae21d60184bf7c78b1326f', autoPay: true });
     expect(out['autoPay']).toBe(true);
+  });
+
+  it('result is autoPost false unless --post and autoPay false unless --auto-pay (body false / absent)', () => {
+    const { autoPost: _p, autoPay: _a, ...bare } = TICKET_PROD_05;
+    for (const b of [TICKET_PROD_05, bare]) {
+      const out = buildStandaloneBody('debit-memo', b, { account: '8a3681c984ae21d60184bf7c78b1326f' });
+      expect(out['autoPost']).toBe(false);
+      expect(out['autoPay']).toBe(false);
+    }
+  });
+
+  it.each(['items', 'invoiceItems', 'debitMemoItems', 'creditMemoItems'])('rejects invoice-path item array "%s"', (k) => {
+    expect(() => buildStandaloneBody('debit-memo', { ...TICKET_PROD_05, [k]: [] }, { account: '8a3681c984ae21d60184bf7c78b1326f' }))
+      .toThrow(new RegExp(`${k} belongs to the invoice-scoped create \\(--invoice\\)`));
+  });
+
+  it.each(['id', 'number', 'memoNumber', 'status', 'invoiceId', 'totalAmount', 'taxAmount', 'balance', 'createdDate', 'updatedDate'])(
+    'rejects read-only field "%s"', (k) => {
+      expect(() => buildStandaloneBody('debit-memo', { ...TICKET_PROD_05, [k]: 'x' }, { account: '8a3681c984ae21d60184bf7c78b1326f' }))
+        .toThrow(new RegExp(`${k} is a read-only field`));
+    });
+
+  it('a valid body with a __c custom field still passes (and is sent through)', () => {
+    const out = buildStandaloneBody('debit-memo', { ...TICKET_PROD_05, Ticket__c: 'FINT-17214', status__c: 'x' }, { account: '8a3681c984ae21d60184bf7c78b1326f' });
+    expect(out['Ticket__c']).toBe('FINT-17214');
+    expect(out['status__c']).toBe('x');
   });
 
   it('credit memos never get an autoPay added (but autoPost defaults to false)', () => {

@@ -534,6 +534,23 @@ describe('zdf create debit-memo — flag matrix (fails before any network call)'
     mockRead.mockReturnValue({ ...TICKET_PROD_05, charges: [{ ...TICKET_PROD_05.charges[0], taxItems: [] }] });
     return expectRejected(['--account', ACCT_ID], /always tax-calculated.*charges\[0\]/);
   });
+  it('nested items[0].taxItems → rejected with the path, zero apiPost', () => {
+    mockRead.mockReturnValue({ ...TICKET_PROD_05, items: [{ invoiceItemId: 'ii', amount: 1, taxItems: [] }] });
+    return expectRejected(['--account', ACCT_ID], /always tax-calculated.*\(items\[0\]\.taxItems\)/);
+  });
+  it.each(['items', 'invoiceItems', 'debitMemoItems', 'creditMemoItems'])('item array %s → rejected as invoice-path, zero apiPost', (k) => {
+    mockRead.mockReturnValue({ ...TICKET_PROD_05, [k]: [{ invoiceItemId: 'ii', amount: 1 }] });
+    return expectRejected(['--account', ACCT_ID], new RegExp(`${k} belongs to the invoice-scoped create`));
+  });
+  it.each(['id', 'number', 'memoNumber', 'status', 'invoiceId', 'totalAmount', 'taxAmount', 'balance', 'createdDate', 'updatedDate'])(
+    'read-only key %s → rejected, zero apiPost', (k) => {
+      mockRead.mockReturnValue({ ...TICKET_PROD_05, [k]: 'x' });
+      return expectRejected(['--account', ACCT_ID], new RegExp(`${k} is a read-only field`));
+    });
+  it('body autoPay:true without --auto-pay → rejected, zero apiPost', () => {
+    mockRead.mockReturnValue({ ...TICKET_PROD_05, autoPay: true });
+    return expectRejected(['--account', ACCT_ID], /body sets autoPay:true; pass --auto-pay to confirm/);
+  });
   it('account conflict (same field type) → rejected, zero network', () => {
     mockRead.mockReturnValue(TICKET_PROD_05);
     return expectRejected(['--account', 'ffffffffffffffffffffffffffffffff'], /conflicts/);
@@ -603,14 +620,67 @@ describe('zdf create debit-memo --account (standalone charge-based)', () => {
     });
   });
 
-  it('FINT-17214 04 body: chargeId/memoItemAmount + autoPay:false sent; the body\'s explicit autoPost:true is honored with a warning', async () => {
+  it('FINT-17214 04 body (autoPost:true) without --post → throws pre-network, file untouched', async () => {
     const f = bodyFile(TICKET_04);
-    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    const before = fsRead(f, 'utf-8');
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    await expect(makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f])).rejects.toThrow('exit');
+    expect(errSpy.mock.calls.flat().join(' ')).toContain('body sets autoPost:true; pass --post to confirm posting immediately (default is Draft so tax can be reviewed first)');
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(fsRead(f, 'utf-8')).toBe(before);
+    exitSpy.mockRestore(); errSpy.mockRestore();
+  });
+
+  it('FINT-17214 04 body with --post: chargeId/memoItemAmount, autoPay:false, autoPost:true sent', async () => {
+    const f = bodyFile(TICKET_04);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f, '--post']);
     const sent = mockPost.mock.calls[0][1] as Record<string, unknown>;
     expect(sent['charges']).toEqual([{ serviceStartDate: '2026-11-30', serviceEndDate: '2026-11-30', chargeId: '8a3684e48a649c0e018a696c084f1e09', memoItemAmount: 86.67 }]);
     expect(sent['autoPay']).toBe(false);
     expect(sent['autoPost']).toBe(true);
-    expect(warned()).toMatch(/autoPost/);
+    expect(warned()).toMatch(/--post: the debit memo will be created POSTED/);
+  });
+
+  it('duplicate guard: a -f file whose _zdf[activeEnv].id is set → throws pre-network naming env + key', async () => {
+    const f = bodyFile({ ...TICKET_PROD_05, _zdf: { sandbox: { id: 'old-dm-id', key: 'DM00000099' } } });
+    const before = fsRead(f, 'utf-8');
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    await expect(makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f])).rejects.toThrow('exit');
+    const msg = errSpy.mock.calls.flat().join(' ');
+    expect(msg).toContain('already created in sandbox as DM00000099');
+    expect(msg).toMatch(/Remove the _zdf\.sandbox entry from the file \(or pass a new file\)/);
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(fsRead(f, 'utf-8')).toBe(before);
+    exitSpy.mockRestore(); errSpy.mockRestore();
+  });
+
+  it('duplicate guard: second run of the SAME -f file after a successful create is refused (no second POST)', async () => {
+    const f = bodyFile(TICKET_PROD_05);
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(mockPost).toHaveBeenCalledTimes(1);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    await expect(makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f])).rejects.toThrow('exit');
+    expect(errSpy.mock.calls.flat().join(' ')).toContain('already created in sandbox as DM00000123');
+    expect(mockPost).toHaveBeenCalledTimes(1);
+    exitSpy.mockRestore(); errSpy.mockRestore();
+  });
+
+  it('duplicate guard: an entry for a DIFFERENT env does not block', async () => {
+    const f = bodyFile({ ...TICKET_PROD_05, _zdf: { StagingUAT: { id: 'other-env-id', key: 'DM-OTHER' } } });
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect(mockPost).toHaveBeenCalledTimes(1);
+    expect(mockPost.mock.calls[0][1]).not.toHaveProperty('_zdf');
+  });
+
+  it('a valid body with a __c custom field is accepted and sent', async () => {
+    const f = bodyFile({ ...TICKET_PROD_05, Ticket__c: 'FINT-17214' });
+    await makeProgram().parseAsync(['node', 'zdf', 'create', 'debit-memo', 'x', '--account', ACCT_ID, '-f', f]);
+    expect((mockPost.mock.calls[0][1] as Record<string, unknown>)['Ticket__c']).toBe('FINT-17214');
   });
 
   it('--account ACG… with a body accountId: the flag wins, exactly one account field is sent', async () => {

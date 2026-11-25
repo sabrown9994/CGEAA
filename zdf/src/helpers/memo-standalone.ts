@@ -17,7 +17,7 @@ import { apiGet, apiPost, zuoraVersionAtLeast } from '../api/client.js';
 import { readResourceFile, writeResourceFile, renameResourceFile } from './file-io.js';
 import { output } from './output.js';
 import { assertSuccess, assertReadSuccess, ZuoraWriteResponse, ZuoraReadResponse } from './zuora-response.js';
-import { stripEnvMap, activeEnvName, setEnvEntry, carryForwardEnvMap, EnvMap, ENV_MAP_KEY } from './env-map.js';
+import { stripEnvMap, activeEnvName, getEnvEntry, setEnvEntry, carryForwardEnvMap, EnvMap, ENV_MAP_KEY } from './env-map.js';
 import { crossTenantKeyValue } from './upsert.js';
 import { reasonText } from './reason-text.js';
 
@@ -120,20 +120,58 @@ export function normalizeChargeLines(charges: Rec[]): Rec[] {
   });
 }
 
-/** Throws if `taxItems` / `taxAutoCalculation` (exact, case-sensitive keys) appear at the top
- * level or on any `charges[i]` line — charge-based memos are always taxed by the tax engine and
- * Zuora rejects both fields on this path. Presence alone is rejected (even `false`/`[]`). */
+/** Throws if `taxItems` / `taxAutoCalculation` (exact, case-sensitive keys) appear ANYWHERE in
+ * the body — top level, `charges[i]`, or any deeper nested object/array (e.g. `items[0].taxItems`)
+ * — naming the path. Charge-based memos are always taxed by the tax engine and Zuora rejects both
+ * fields on this path. Presence alone is rejected (even `false`/`[]`). The `_zdf` map and custom
+ * fields (`__c`) are not walked. */
 export function assertNoTaxOverrides(kind: MemoKind, body: Rec): void {
   const base =
     `Charge-based ${noun(kind)}s are always tax-calculated by the tax engine; ` +
     `remove taxItems/taxAutoCalculation from the body`;
-  if (TAX_KEYS.some((k) => has(body, k))) throw new Error(base);
-  const charges = body['charges'];
-  if (Array.isArray(charges)) {
-    charges.forEach((line, i) => {
-      if (isObj(line) && TAX_KEYS.some((k) => has(line, k))) throw new Error(`${base} (charges[${i}])`);
-    });
+  const seen = new WeakSet<object>();
+  const walk = (node: unknown, path: string): void => {
+    if (node === null || typeof node !== 'object' || seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      node.forEach((v, i) => walk(v, `${path}[${i}]`));
+      return;
+    }
+    for (const [k, v] of Object.entries(node as Rec)) {
+      if (path === '' && k === ENV_MAP_KEY) continue;
+      if (k.endsWith('__c')) continue;
+      const here = path ? `${path}.${k}` : k;
+      if ((TAX_KEYS as readonly string[]).includes(k)) throw new Error(`${base} (${here})`);
+      walk(v, here);
+    }
+  };
+  walk(body, '');
+}
+
+/** Item arrays that belong to the invoice-scoped create (or a pulled memo), never a charge-based one. */
+const INVOICE_PATH_KEYS = ['items', 'invoiceItems', 'debitMemoItems', 'creditMemoItems'] as const;
+/** Read-only / response-only fields — typically present because the file is a PULLED memo. */
+const READ_ONLY_KEYS = [
+  'id', 'number', 'memoNumber', 'status', 'invoiceId', 'totalAmount', 'taxAmount', 'balance', 'createdDate', 'updatedDate',
+] as const;
+
+/** Rejects (pre-network) top-level keys that must not reach the standalone `POST /v1/{kind}s`:
+ * invoice-scoped item arrays and read-only fields. Custom fields (`__c`) and `_zdf` are unaffected. */
+export function assertNoForeignFields(kind: MemoKind, body: Rec): void {
+  const itemKeys = INVOICE_PATH_KEYS.filter((k) => has(body, k));
+  const roKeys = READ_ONLY_KEYS.filter((k) => has(body, k));
+  if (itemKeys.length === 0 && roKeys.length === 0) return;
+  const parts: string[] = [];
+  if (itemKeys.length) {
+    parts.push(
+      `${itemKeys.join(', ')} belong${itemKeys.length === 1 ? 's' : ''} to the invoice-scoped create ` +
+      `(--invoice); a standalone --account ${noun(kind)} takes charges[] only`
+    );
   }
+  if (roKeys.length) {
+    parts.push(`${roKeys.join(', ')} ${roKeys.length === 1 ? 'is a' : 'are'} read-only field${roKeys.length === 1 ? '' : 's'} (e.g. from a pulled memo) and cannot be sent on create`);
+  }
+  throw new Error(`Standalone ${kind} create: ${parts.join('; ')}. Remove ${[...itemKeys, ...roKeys].join(', ')} from the body.`);
 }
 
 /** Resolves the single account field to send. `--account` 32-hex → `accountId`, else
@@ -165,20 +203,25 @@ function applyAccount(kind: MemoKind, body: Rec, account: string | undefined): v
   body[field] = key;
 }
 
-function boolFlag(body: Rec, field: string, forced: boolean | undefined): boolean {
-  if (forced) return true;
-  if (!has(body, field)) return false;
-  const v = body[field];
-  if (typeof v !== 'boolean') throw new Error(`Body ${field} must be true or false; got ${JSON.stringify(v)}.`);
-  return v;
+/** autoPost / autoPay resolution (AC-1.4 / AC-1.5): the flag forces true; otherwise the result is
+ * false. A body `true` is NOT honoured silently — it must be confirmed with the flag, or the create
+ * throws pre-network. A body `false` (or absence) is fine; a non-boolean is rejected. */
+function confirmedFlag(body: Rec, field: string, flagName: string, forced: boolean | undefined, why: string): boolean {
+  if (has(body, field)) {
+    const v = body[field];
+    if (typeof v !== 'boolean') throw new Error(`Body ${field} must be true or false; got ${JSON.stringify(v)}.`);
+    if (v === true && !forced) throw new Error(`body sets ${field}:true; pass ${flagName} to confirm ${why}`);
+  }
+  return forced === true;
 }
 
 /**
  * Builds the outbound `POST /v1/{kind}s` body from the user's file. Never mutates `raw`.
- * Order: tax-override check → strip `_zdf` → account → autoPost/autoPay → charge normalisation.
- * autoPost: `opts.post` → true, else the body's value if present, else **false** (Draft).
- * autoPay (debit memos only): `opts.autoPay` → true, else the body's value if present, else
- * **false**. Credit memos never get an `autoPay` added (any other body field is left alone).
+ * Order: tax-override check (any depth) → invoice-path/read-only field check → strip `_zdf` →
+ * account → autoPost/autoPay → charge normalisation.
+ * autoPost: true iff `opts.post` (a body `autoPost:true` without `--post` throws) — default Draft.
+ * autoPay (debit memos only): true iff `opts.autoPay` (a body `autoPay:true` without `--auto-pay`
+ * throws). Credit memos never get an `autoPay` added (any other body field is left alone).
  */
 export function buildStandaloneBody(
   kind: MemoKind,
@@ -187,10 +230,15 @@ export function buildStandaloneBody(
 ): Rec {
   if (!isObj(raw)) throw new Error(`The ${kind} body must be a JSON object.`);
   assertNoTaxOverrides(kind, raw);
+  assertNoForeignFields(kind, raw);
   const body = stripEnvMap({ ...raw });
   applyAccount(kind, body, opts.account);
-  body['autoPost'] = boolFlag(body, 'autoPost', opts.post);
-  if (kind === 'debit-memo') body['autoPay'] = boolFlag(body, 'autoPay', opts.autoPay);
+  body['autoPost'] = confirmedFlag(body, 'autoPost', '--post', opts.post,
+    'posting immediately (default is Draft so tax can be reviewed first)');
+  if (kind === 'debit-memo') {
+    body['autoPay'] = confirmedFlag(body, 'autoPay', '--auto-pay', opts.autoPay,
+      'automatic payment collection (default is false so an offsetting memo cannot trigger a card charge)');
+  }
   const charges = body['charges'];
   if (!Array.isArray(charges) || charges.length === 0) {
     throw new Error(
@@ -282,14 +330,24 @@ export async function createStandaloneMemo(
 ): Promise<void> {
   const raw: unknown = opts.file ? JSON.parse(readFileSync(opts.file, 'utf-8')) : readResourceFile(kind, name);
   if (!isObj(raw)) throw new Error(`The ${kind} body must be a JSON object.`);
+  // Duplicate guard: a file that already records a memo in THIS env was already created here —
+  // re-running it would create a second financial document. No override flag by design.
+  const env = activeEnvName();
+  const existing = getEnvEntry(raw, env);
+  if (existing?.id) {
+    throw new Error(
+      `This ${noun(kind)} was already created in ${env} as ${existing.key ?? existing.id} ` +
+      `(${ENV_MAP_KEY}.${env} in ${opts.file ?? `the ${kind} file "${name}"`}). Remove the ${ENV_MAP_KEY}.${env} ` +
+      `entry from the file (or pass a new file) to create another one on purpose.`
+    );
+  }
   const body = buildStandaloneBody(kind, raw, opts);
   const priorMap = raw[ENV_MAP_KEY] as EnvMap | undefined;
 
-  if (body['autoPost'] === true) {
+  if (opts.post) {
     output.warn(
-      (opts.post ? '--post' : 'The body sets autoPost: true') +
-      ` — the ${noun(kind)} will be created POSTED. Tax is calculated by the tax engine and cannot be ` +
-      `inspected (or the memo deleted) first. Omit it to create a Draft.`
+      `--post: the ${noun(kind)} will be created POSTED. Tax is calculated by the tax engine and cannot be ` +
+      `inspected (or the memo deleted) first. Omit --post to create a Draft.`
     );
   }
   if (kind === 'debit-memo' && body['autoPay'] === true) {
