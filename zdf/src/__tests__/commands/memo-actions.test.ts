@@ -339,3 +339,86 @@ describe('unapply credit-memo', () => {
     expect(errOut()).toContain('not applied');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Possibly-committed PUT hint (non-idempotent writes): transport / 5xx errors
+// carry a re-check hint; definite refusals (4xx, success:false) do not.
+// ---------------------------------------------------------------------------
+
+const HINT = /may have been recorded by Zuora even though no response was received/;
+const networkErr = () => Object.assign(new Error('timeout of 30000ms exceeded'), { code: 'ECONNABORTED' });
+const http5xx = { statusCode: 503, message: 'Service Unavailable', errors: [] };
+const http4xx = { statusCode: 400, message: 'Invalid amount for application', errors: [{ code: '53100020', message: 'Invalid amount for application' }] };
+const rejected200 = { success: false, reasons: [{ code: 53100320, message: 'amount exceeds balance' }] };
+
+describe.each([
+  ['apply', ['--invoice', 'INV', '--amount', '10']],
+  ['unapply', ['--invoice', 'INV', '--amount', '10']],
+])('%s credit-memo: PUT failure classification', (verb, flags) => {
+  beforeEach(() => {
+    routeGets({ '/v1/credit-memos/CM': CM, '/v1/invoices/INV': INV });
+  });
+  const argv = () => [verb, 'credit-memo', 'CM', ...flags];
+
+  it('network error with no response -> hint naming the documents and before-figures, original reason kept, exit 1', async () => {
+    mockPut.mockRejectedValue(networkErr());
+    expect(await run(argv())).toBe(1);
+    const err = errOut();
+    expect(err).toContain('timeout of 30000ms exceeded');
+    expect(err).toMatch(HINT);
+    expect(err).toContain(`The ${verb} request may have been recorded`);
+    expect(err).toContain('Before retrying, re-check credit memo CMCG00055306 unapplied amount and invoice INVCG01597313 open balance');
+    expect(err).toContain('86.67');
+    expect(err).toContain('2600.00');
+    expect(mockPut).toHaveBeenCalledTimes(1);
+  });
+
+  it('HTTP 5xx -> hint, exit 1', async () => {
+    mockPut.mockRejectedValue(http5xx);
+    expect(await run(argv())).toBe(1);
+    expect(errOut()).toMatch(HINT);
+    expect(errOut()).toContain('Service Unavailable');
+  });
+
+  it('HTTP 4xx with a Zuora error body -> definite refusal, no hint, exit 1', async () => {
+    mockPut.mockRejectedValue(http4xx);
+    expect(await run(argv())).toBe(1);
+    expect(errOut()).toContain('Invalid amount for application');
+    expect(errOut()).not.toMatch(HINT);
+  });
+
+  it('success:false 200 -> rejection, no hint, exit 1', async () => {
+    mockPut.mockResolvedValue(rejected200);
+    expect(await run(argv())).toBe(1);
+    expect(errOut()).toContain('amount exceeds balance');
+    expect(errOut()).not.toMatch(HINT);
+  });
+});
+
+describe('post: PUT failure classification', () => {
+  beforeEach(() => { mockGet.mockResolvedValue(draft); });
+  const POST_HINT = 'The post request may have been recorded by Zuora even though no response was received. Re-check debit-memo DM-1 status before retrying (a Posted memo cannot be unposted).';
+
+  it('network error with no response -> post hint, original reason kept, exit 1', async () => {
+    mockPut.mockRejectedValue(networkErr());
+    expect(await run(['post', 'debit-memo', 'DM-1'])).toBe(1);
+    expect(errOut()).toContain('timeout of 30000ms exceeded');
+    expect(errOut()).toContain(POST_HINT);
+  });
+  it('HTTP 5xx -> post hint, exit 1', async () => {
+    mockPut.mockRejectedValue(http5xx);
+    expect(await run(['post', 'debit-memo', 'DM-1'])).toBe(1);
+    expect(errOut()).toContain(POST_HINT);
+  });
+  it('HTTP 4xx -> no hint, exit 1', async () => {
+    mockPut.mockRejectedValue(http4xx);
+    expect(await run(['post', 'debit-memo', 'DM-1'])).toBe(1);
+    expect(errOut()).toContain('Invalid amount for application');
+    expect(errOut()).not.toMatch(HINT);
+  });
+  it('success:false 200 -> no hint, exit 1', async () => {
+    mockPut.mockResolvedValue(rejected200);
+    expect(await run(['post', 'debit-memo', 'DM-1'])).toBe(1);
+    expect(errOut()).not.toMatch(HINT);
+  });
+});

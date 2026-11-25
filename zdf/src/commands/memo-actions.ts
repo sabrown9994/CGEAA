@@ -26,6 +26,24 @@ export async function resolveMemo(kind: MemoKind, key: string): Promise<Rec> {
   return memo;
 }
 
+/**
+ * PUT for a NON-IDEMPOTENT write (post / apply / unapply). A definite refusal — a 4xx response
+ * (client.ts throws `{ statusCode, message, errors }`) or a 200 `success:false` (left to the
+ * caller's `assertSuccess`) — is rethrown/returned untouched. Anything else thrown (a transport
+ * error with no response, a timeout, or an HTTP 5xx) means Zuora may have committed the write,
+ * so the error is rethrown with the original reason plus `hint`, telling the user what to
+ * re-check before re-running (a blind re-run could double-apply or hit an already-Posted memo).
+ */
+export async function putNonIdempotent(path: string, body: unknown, hint: string): Promise<ZuoraWriteResponse> {
+  try {
+    return await apiPut<ZuoraWriteResponse>(path, body);
+  } catch (e) {
+    const status = (e as { statusCode?: unknown } | null)?.statusCode;
+    if (typeof status === 'number' && status >= 400 && status < 500) throw e;
+    throw new Error(`${reasonText(e)}\n${hint}`);
+  }
+}
+
 function describeMemo(kind: MemoKind, memo: Rec, fields: string[]): string {
   const num = String(memo[numberField(kind)] ?? memo['id']);
   return `${kind} ${num}: ` + fields.map(f => `${f}=${String(memo[f])}`).join(', ');
@@ -41,7 +59,12 @@ async function postMemo(kind: MemoKind, key: string): Promise<void> {
   }
   output.info(`About to post — ${describeMemo(kind, memo, ['status', 'amount', 'taxAmount'])}`);
 
-  const res = await apiPut<ZuoraWriteResponse>(`/v1/${kind}s/${id}/post`, {});
+  const res = await putNonIdempotent(
+    `/v1/${kind}s/${id}/post`,
+    {},
+    `The post request may have been recorded by Zuora even though no response was received. ` +
+    `Re-check ${kind} ${num} status before retrying (a Posted memo cannot be unposted).`,
+  );
   assertSuccess(res, `${kind} post`);
 
   try {
@@ -139,7 +162,16 @@ async function applyOrUnapply(verb: 'apply' | 'unapply', cmKey: string, opts: Ap
   const body = kind === 'invoice'
     ? { invoices: [{ invoiceId: target.id, amount }] }
     : { debitMemos: [{ debitMemoId: target.id, amount }] };
-  const res = await apiPut<ZuoraWriteResponse>(`/v1/credit-memos/${cm.id}/${verb}`, body);
+  const tLabel = kind === 'invoice' ? 'invoice' : 'debit memo';
+  const res = await putNonIdempotent(
+    `/v1/credit-memos/${cm.id}/${verb}`,
+    body,
+    `The ${verb} request may have been recorded by Zuora even though no response was received. ` +
+    `Before retrying, re-check credit memo ${cm.state.number} unapplied amount and ${tLabel} ` +
+    `${target.state.number} open balance (before this request: unapplied ` +
+    `${fmtMoney(cm.state.unappliedAmount)}, open balance ${fmtMoney(target.state.balance)}; ` +
+    `requested ${fmtMoney(amount)}).`,
+  );
   assertSuccess(res, `credit-memo ${verb}`);
 
   const done = verb === 'apply' ? 'Applied' : 'Unapplied';
