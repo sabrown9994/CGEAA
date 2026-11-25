@@ -14,6 +14,7 @@ const RESOURCE = 'data-query';
 const ENDPOINT = '/query/jobs';
 
 const POLL_INTERVAL_MS = 3000;
+const MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024;
 
 /** Strip leading whitespace and SQL comments (-- line, /* block *\/), then require SELECT or WITH. */
 function assertSelectOnly(sql: string): void {
@@ -128,7 +129,21 @@ export function register(program: Command): void {
         if (typeof dataFile !== 'string' || !dataFile) throw new Error(`Data query job ${jobId} completed but returned no dataFile.`);
         // Presigned S3 URL: plain GET with NO Authorization header (never send the bearer token to
         // S3), and never logged/persisted (does not go through the debug-logging request() path).
-        const dl = await axios.get<string>(dataFile, { responseType: 'text', transformResponse: (d: unknown) => d });
+        // Failures are rethrown sanitized: an AxiosError carries config.url (the presigned URL) and
+        // the runner dumps raw errors under --debug, so the original must never propagate.
+        let dl: { data: unknown };
+        try {
+          dl = await axios.get<string>(dataFile, {
+            responseType: 'text',
+            transformResponse: (d: unknown) => d,
+            maxContentLength: MAX_DOWNLOAD_BYTES,
+            maxBodyLength: MAX_DOWNLOAD_BYTES,
+            validateStatus: (st: number) => st >= 200 && st < 300,
+          });
+        } catch (e) {
+          const ax = e as { response?: { status?: number }; code?: string };
+          throw new Error(`Data query result download failed: ${ax.response?.status ?? ax.code ?? 'unknown error'}`);
+        }
         const text = typeof dl.data === 'string' ? dl.data : String(dl.data ?? '');
         const ext = format === 'CSV' ? 'csv' : 'jsonl';
         const resultPath = writeResourceFileAs(RESOURCE, jobId, text, ext);
@@ -136,7 +151,8 @@ export function register(program: Command): void {
         const rows = format === 'CSV' ? Math.max(0, lines - 1) : lines;
         // Job JSON is written REDACTED: dataFile is a presigned URL carrying temporary AWS credentials.
         writeResourceFile(RESOURCE, jobId, redactPresigned(job));
-        output.success(`Data query job ${jobId} completed: ${rows} rows written to ${resultPath}`);
+        if (rows === 0) output.warn(`Data query job ${jobId} completed but returned 0 rows (empty result written to ${resultPath}).`);
+        else output.success(`Data query job ${jobId} completed: ${rows} rows written to ${resultPath}`);
         warnIfNotGitIgnored(resultPath);
       })()
     );

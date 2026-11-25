@@ -4,6 +4,7 @@ import { getActiveEnv } from '../auth/config.js';
 import { ensureToken } from '../auth/token.js';
 import type { ZuoraErrorResponse } from '../types.js';
 import { output } from '../helpers/output.js';
+import { redactPresigned } from '../helpers/redact.js';
 
 let debugEnabled = false;
 
@@ -58,7 +59,7 @@ async function request<T>(method: string, path: string, data?: unknown): Promise
       },
     });
     log(`← ${response.status} ${method} ${path}`);
-    log('  response body:', JSON.stringify(response.data, null, 2));
+    log('  response body:', JSON.stringify(redactPresigned(response.data), null, 2));
     return response.data;
   };
 
@@ -144,7 +145,7 @@ function handleAxiosError(err: unknown, method: string, path: string): never {
   if (axiosErr.response) {
     const { status, data: body } = axiosErr.response;
     log(`← ${status} ${method} ${path} (error)`);
-    log('  error body:', JSON.stringify(body, null, 2));
+    log('  error body:', JSON.stringify(redactPresigned(body), null, 2));
     const errors = extractZuoraErrors(body);
     const bodyMessage = body?.message;
     let message =

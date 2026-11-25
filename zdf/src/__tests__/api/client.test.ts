@@ -24,7 +24,7 @@ vi.mock('../../auth/token.js', () => ({ ensureToken: mockEnsureToken }));
 const mockWarn = vi.hoisted(() => vi.fn());
 vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: mockWarn } }));
 
-import { apiGet, apiPost, apiPut, apiPatch, apiDelete, apiQuery, APIQUERY_MAX_ROWS, setMaxRows, extractZuoraErrors, setZuoraVersion, getZuoraVersion, zuoraVersionAtLeast } from '../../api/client.js';
+import { setDebug, apiGet, apiPost, apiPut, apiPatch, apiDelete, apiQuery, APIQUERY_MAX_ROWS, setMaxRows, extractZuoraErrors, setZuoraVersion, getZuoraVersion, zuoraVersionAtLeast } from '../../api/client.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -409,5 +409,21 @@ describe('zuora-version header', () => {
     expect(zuoraVersionAtLeast(330)).toBe(true);
     setZuoraVersion('300.0');
     expect(zuoraVersionAtLeast(330)).toBe(false);
+  });
+});
+
+describe('debug logging redaction', () => {
+  afterEach(() => setDebug(false));
+  it('never prints presigned dataFile URLs in debug output', async () => {
+    const signed = 'https://s3.example/r?X-Amz-Signature=SIG&X-Amz-Security-Token=TOK';
+    mockRequest.mockResolvedValue({ status: 200, data: { data: { dataFile: signed, note: signed } } });
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    setDebug(true);
+    const res = await apiGet<{ data: { dataFile: string } }>('/query/jobs/j1');
+    expect(res.data.dataFile).toBe(signed); // caller still gets the real value
+    const out = spy.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(out).toContain('response body');
+    expect(out).not.toMatch(/X-Amz-/i);
+    spy.mockRestore();
   });
 });

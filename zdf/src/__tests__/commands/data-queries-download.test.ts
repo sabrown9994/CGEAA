@@ -167,6 +167,50 @@ describe('create data-query download (AC-7)', () => {
   });
 });
 
+describe('download hardening (fix round 1)', () => {
+  const setup = () => {
+    mockPost.mockResolvedValue({ data: { id: 'job-7' } });
+    mockGet.mockResolvedValue({ data: { id: 'job-7', queryStatus: 'completed', dataFile: SIGNED } });
+  };
+
+  it('passes size bounds and a 2xx validateStatus to axios', async () => {
+    setup();
+    mockAxiosGet.mockResolvedValue({ data: '{"a":1}\n' });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await run(['create', 'data-query', 'q']);
+    const cfg = mockAxiosGet.mock.calls[0][1];
+    expect(cfg.maxContentLength).toBe(500 * 1024 * 1024);
+    expect(cfg.maxBodyLength).toBe(500 * 1024 * 1024);
+    expect(cfg.validateStatus(403)).toBe(false);
+    expect(cfg.validateStatus(200)).toBe(true);
+  });
+
+  it('failed download (AxiosError holding presigned URL) is sanitized, incl. --debug output', async () => {
+    setup();
+    mockAxiosGet.mockRejectedValue(Object.assign(new Error(`Request failed for ${SIGNED}`), {
+      response: { status: 403 }, config: { url: SIGNED },
+    }));
+    vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const err = await run(['--debug', 'create', 'data-query', 'q']);
+    expect(err).toBeTruthy();
+    const text = errSpy.mock.calls.map((c) => c.map((x) => (x instanceof Error ? `${x.message}\n${x.stack}` : JSON.stringify(x))).join(' ')).join('\n');
+    expect(text).toContain('Data query result download failed: 403');
+    expect(text).not.toMatch(/X-Amz-/i);
+  });
+
+  it('empty result still writes the file but warns instead of succeeding', async () => {
+    setup();
+    mockAxiosGet.mockResolvedValue({ data: '' });
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await run(['create', 'data-query', 'q'])).toBeNull();
+    expect(readFileSync(join(tmp, 'data-queries', 'job-7.jsonl'), 'utf-8')).toBe('');
+    expect(warnSpy.mock.calls.map((c) => c.join(' ')).join('\n')).toMatch(/0 rows/);
+    expect(logSpy.mock.calls.map((c) => c.join(' ')).join('\n')).not.toMatch(/completed: 0 rows/);
+  });
+});
+
 describe('pull data-query redaction', () => {
   it('redacts dataFile and X-Amz- strings before writing', async () => {
     mockGet.mockResolvedValue({ data: { id: 'job-9', queryStatus: 'completed', dataFile: SIGNED, note: SIGNED } });
