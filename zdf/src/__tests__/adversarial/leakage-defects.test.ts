@@ -123,3 +123,24 @@ describe('ADVERSARIAL DEFECTS — leakage on error paths', () => {
     expect(outText()).not.toContain(BEARER);
   });
 });
+
+describe('fix wave round 1 — --debug end-to-end scrubbing', () => {
+  it('--debug + a 5xx body echoing the Authorization header prints no token on any stream', async () => {
+    mockRequest.mockRejectedValue(httpErr(503, { gateway: 'edge-1', echo: `Authorization: Bearer ${BEARER}`, headers: { Authorization: `Bearer ${BEARER}` } }));
+    expect(await run('--debug', 'list', 'credit-memos', '--account', '8a3681c984ae21d60184bf7c78b1326f')).toBe(1);
+    expect(outText()).not.toContain(BEARER);
+    expect(outText()).toContain('edge-1');
+  });
+
+  it('--debug + a failed OAuth token request never prints the client_secret', async () => {
+    const { ensureToken } = await import('../../auth/token.js');
+    vi.mocked(ensureToken).mockRejectedValueOnce(Object.assign(new Error('Request failed with status code 401'), {
+      isAxiosError: true,
+      response: { status: 401, data: { error: 'invalid_client' } },
+      config: { method: 'post', url: 'https://rest.test.zuora.com/oauth/token', data: 'grant_type=client_credentials&client_id=cid&client_secret=CLIENT-SECRET-XYZ' },
+    }));
+    expect(await run('--debug', 'list', 'credit-memos', '--account', '8a3681c984ae21d60184bf7c78b1326f')).toBe(1);
+    expect(outText()).toContain('[zdf:debug]');
+    expect(outText()).not.toContain('CLIENT-SECRET-XYZ');
+  });
+});

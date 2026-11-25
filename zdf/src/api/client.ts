@@ -30,8 +30,17 @@ export function zuoraVersionAtLeast(min: number): boolean {
   return !Number.isNaN(n) && n >= min;
 }
 
+/** `--debug` logger. EVERY argument is rendered to text and passed through `scrubSecrets`, so no
+ * debug line can carry a bearer token, `client_secret` / `access_token` parameter or presigned
+ * `X-Amz-*` value — whatever a request body, response body or gateway-echoed error body holds. */
 function log(...args: unknown[]): void {
-  if (debugEnabled) console.error('[zdf:debug]', ...args);
+  if (!debugEnabled) return;
+  const safe = args.map((a) => {
+    let text: string;
+    try { text = typeof a === 'string' ? a : JSON.stringify(a) ?? String(a); } catch { text = '<unserializable>'; }
+    return scrubSecrets(text);
+  });
+  console.error('[zdf:debug]', ...safe);
 }
 
 function createAxiosInstance(baseUrl: string): AxiosInstance {
@@ -45,7 +54,7 @@ async function request<T>(method: string, path: string, data?: unknown): Promise
 
   const attempt = async (bearerToken: string): Promise<T> => {
     log(`→ ${method} ${env.baseUrl}${path}`);
-    if (data !== undefined) log('  request body:', JSON.stringify(data, null, 2));
+    if (data !== undefined) log('  request body:', typeof data === 'string' ? redactPresigned(data) : JSON.stringify(redactPresigned(data), null, 2));
 
     const zuoraVersion = getZuoraVersion();
     const response = await client.request<T>({
@@ -146,11 +155,12 @@ function handleAxiosError(err: unknown, method: string, path: string): never {
     const { status, data: body } = axiosErr.response;
     log(`← ${status} ${method} ${path} (error)`);
     log('  error body:', JSON.stringify(redactPresigned(body), null, 2));
-    const errors = extractZuoraErrors(body);
+    // Everything built from the body reaches stderr / CI logs: scrub it (a gateway can echo headers).
+    const errors = extractZuoraErrors(body).map((e) => ({ code: e.code, message: scrubSecrets(e.message) }));
     const bodyMessage = body?.message;
     let message =
       typeof bodyMessage === 'string' && bodyMessage.length > 0
-        ? bodyMessage
+        ? scrubSecrets(bodyMessage)
         : errors.length > 0 && errors[0].message.length > 0
           ? errors[0].message
           : `HTTP ${status}`;

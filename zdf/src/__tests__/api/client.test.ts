@@ -463,3 +463,43 @@ describe('error redaction (fix wave D2/D3)', () => {
     expect(e2.message).not.toMatch(/X-Amz-|SIG|TOK|LEAKED/);
   });
 });
+
+describe('--debug logs and error messages are scrubbed (fix wave round 1, D2)', () => {
+  const SECRET = 'abc123SECRET';
+  let spy: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => { spy = vi.spyOn(console, 'error').mockImplementation(() => {}); setDebug(true); });
+  afterEach(() => { setDebug(false); spy.mockRestore(); });
+  const dbg = () => spy.mock.calls.map((c) => c.map(String).join(' ')).join('\n');
+
+  it.each([400, 502])('an HTTP %i body echoing Authorization: Bearer leaves no token in debug output or the thrown error', async (status) => {
+    mockRequest.mockRejectedValueOnce({ response: { status, data: { echo: { headers: { Authorization: `Bearer ${SECRET}` } }, requestId: 'REQ-77', hint: 'useful detail' } } });
+    const e = (await apiGet('/v1/accounts/1').catch((x: unknown) => x)) as { message: string };
+    expect(dbg()).toContain('error body');
+    expect(dbg()).not.toContain(SECRET);
+    expect(e.message).not.toContain(SECRET);
+    // a normal error body still logs usefully — its other fields stay visible
+    expect(dbg()).toContain('REQ-77');
+    expect(dbg()).toContain('useful detail');
+    expect(dbg()).toContain('Bearer <redacted>');
+  });
+
+  it('a body message / errors[].message containing a Bearer token is scrubbed in the thrown error', async () => {
+    mockRequest.mockRejectedValueOnce({ response: { status: 403, data: { message: `Invalid header Authorization: Bearer ${SECRET}` } } });
+    const e1 = (await apiGet('/v1/accounts/1').catch((x: unknown) => x)) as { message: string };
+    expect(e1.message).toBe('Invalid header Authorization: Bearer <redacted>');
+    mockRequest.mockRejectedValueOnce({ response: { status: 400, data: { reasons: [{ code: 'E1', message: `bad Bearer ${SECRET}` }, { code: 'E2', message: 'plain' }] } } });
+    const e2 = (await apiGet('/v1/accounts/1').catch((x: unknown) => x)) as { message: string; errors: Array<{ code: string; message: string }> };
+    expect(e2.message).toBe('bad Bearer <redacted>');
+    expect(e2.errors).toEqual([{ code: 'E1', message: 'bad Bearer <redacted>' }, { code: 'E2', message: 'plain' }]);
+    expect(dbg()).not.toContain(SECRET);
+  });
+
+  it('a form-encoded request body with client_secret, and a response body with access_token, never reach debug output', async () => {
+    mockRequest.mockResolvedValueOnce({ status: 200, data: { note: `access_token=${SECRET}&expires_in=3600`, ok: true } });
+    await apiPost('/oauth/token', `grant_type=client_credentials&client_id=cid&client_secret=${SECRET}`);
+    expect(dbg()).toContain('request body');
+    expect(dbg()).toContain('client_id=cid');
+    expect(dbg()).toContain('client_secret=<redacted>');
+    expect(dbg()).not.toContain(SECRET);
+  });
+});
