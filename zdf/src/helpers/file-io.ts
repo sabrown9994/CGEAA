@@ -210,6 +210,82 @@ export function deleteResourceFile(resourceType: string, id: string, ext = 'json
   if (existsSync(p)) unlinkSync(p);
 }
 
+/** Envs OTHER than `activeEnv` that the record's `_zdf` map links to a record id. */
+function otherEnvLinks(rec: Record<string, unknown>, activeEnv: string | undefined): string[] {
+  const envMap = rec['_zdf'];
+  if (!envMap || typeof envMap !== 'object' || Array.isArray(envMap)) return [];
+  return Object.entries(envMap as Record<string, unknown>)
+    .filter(([env, entry]) => env !== activeEnv && !!entry && typeof entry === 'object'
+      && typeof (entry as Record<string, unknown>)['id'] === 'string' && (entry as Record<string, unknown>)['id'] !== '')
+    .map(([env]) => env);
+}
+
+/**
+ * Whether a local file holds the ACTIVE env's copy of record `id`, so a 404 for `id` in the active
+ * env means "this file's record is gone": its own id must be `id`, AND either `_zdf[activeEnv].id`
+ * is `id` or it carries no `_zdf` link to any OTHER env. A file matched ONLY via another env's
+ * `_zdf[X].id` — or whose content is another env's record (e.g. a Production snapshot) — does not.
+ * Unparseable / non-object files keep the legacy behavior (deletable).
+ */
+function ownedByActiveEnv(parsed: unknown, id: string, activeEnv: string | undefined): boolean {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
+  const rec = parsed as Record<string, unknown>;
+  if (recordId(rec) !== id) return false;
+  const envMap = rec['_zdf'];
+  if (activeEnv !== undefined && envMap && typeof envMap === 'object' && !Array.isArray(envMap)) {
+    const active = (envMap as Record<string, unknown>)[activeEnv];
+    if (active && typeof active === 'object' && (active as Record<string, unknown>)['id'] === id) return true;
+  }
+  return otherEnvLinks(rec, activeEnv).length === 0;
+}
+
+function readJsonOrUndefined(p: string): unknown {
+  try {
+    return JSON.parse(readFileSync(p, 'utf-8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The "remote record is gone" cleanup for a pull whose GET 404'd in `activeEnv`. Unlike
+ * `deleteResourceFile` (whose stored-id fallback matches ANY `_zdf[env].id`), this only removes a
+ * file that holds the ACTIVE env's copy of `id` (see `ownedByActiveEnv`) — a 404 in one tenant
+ * says nothing about another tenant's snapshot, so a file linked to another env is KEPT and
+ * returned in `kept` (with the env names it is linked to) for the caller to warn about.
+ * Candidates: the exact `<id>.json` if present, else (natural-keyed resources) every file whose
+ * stored id / `_zdf` id matches; at most one file is deleted (the first owned match), as before.
+ */
+export function deleteResourceFileForActiveEnv(
+  resourceType: string,
+  id: string,
+  activeEnv: string | undefined,
+): { deleted: string | null; kept: Array<{ path: string; linkedTo: string[] }> } {
+  const kept: Array<{ path: string; linkedTo: string[] }> = [];
+  const consider = (p: string): boolean => {
+    const parsed = readJsonOrUndefined(p);
+    if (ownedByActiveEnv(parsed, id, activeEnv)) {
+      unlinkSync(p);
+      return true;
+    }
+    kept.push({ path: p, linkedTo: otherEnvLinks(parsed as Record<string, unknown>, activeEnv) });
+    return false;
+  };
+  const direct = resourcePath(resourceType, id);
+  if (existsSync(direct)) return { deleted: consider(direct) ? direct : null, kept };
+  if (!hasNaturalKey(resourceType)) return { deleted: null, kept };
+  const dir = join(outputDir(), sanitizeSegment(RESOURCE_SUBFOLDERS[resourceType] ?? resourceType));
+  if (!existsSync(dir)) return { deleted: null, kept };
+  for (const f of readdirSync(dir)) {
+    if (!f.endsWith('.json')) continue;
+    const p = join(dir, f);
+    const parsed = readJsonOrUndefined(p);
+    if (!parsed || typeof parsed !== 'object' || !matchesStoredId(parsed as Record<string, unknown>, id)) continue;
+    if (consider(p)) return { deleted: p, kept };
+  }
+  return { deleted: null, kept };
+}
+
 export function resolveFilePath(resourceType: string, nameOrId: string, ext = 'json'): string {
   return resourcePath(resourceType, nameOrId, ext);
 }

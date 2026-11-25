@@ -6,7 +6,7 @@ import os from 'os';
 const testOutputDir = join(os.tmpdir(), `zdf-fileio-test-${Date.now()}`);
 process.env.ZDF_OUTPUT_DIR = testOutputDir;
 
-import { readResourceFile, writeResourceFile, renameResourceFile, resolveFilePath, deleteResourceFile, readResourceFileByIdOrName, setOutputDirOverride, getOutputDir, resolveResourceFilePathByIdOrName } from '../../helpers/file-io.js';
+import { readResourceFile, writeResourceFile, renameResourceFile, resolveFilePath, deleteResourceFile, readResourceFileByIdOrName, setOutputDirOverride, getOutputDir, resolveResourceFilePathByIdOrName, deleteResourceFileForActiveEnv } from '../../helpers/file-io.js';
 import { OUTPUT_DIR } from '../../constants.js';
 
 afterEach(() => {
@@ -161,5 +161,52 @@ describe('resolveResourceFilePathByIdOrName', () => {
     expect(resolveResourceFilePathByIdOrName('debit-memo', 'DM-404')).toBeUndefined();
     expect(resolveResourceFilePathByIdOrName('debit-memo', '../etc/passwd')).toBeUndefined();
     expect(resolveResourceFilePathByIdOrName('debit-memo', '')).toBeUndefined();
+  });
+});
+
+describe('deleteResourceFileForActiveEnv (404 cleanup scoped to the active env — fix wave D1)', () => {
+  it('deletes an ordinary single-env file (no _zdf) found by stored id', () => {
+    const p = writeResourceFile('account', 'internal-id-1', { basicInfo: { id: 'internal-id-1', accountNumber: 'A1' } });
+    expect(deleteResourceFileForActiveEnv('account', 'internal-id-1', 'intQA')).toEqual({ deleted: p, kept: [] });
+    expect(existsSync(p)).toBe(false);
+  });
+
+  it('deletes a file whose _zdf links only the active env to this id', () => {
+    const p = writeResourceFile('debit-memo', 'dm-int-1', { id: 'dm-int-1', number: 'DM-1', _zdf: { intQA: { id: 'dm-int-1', key: 'DM-1' } } });
+    expect(deleteResourceFileForActiveEnv('debit-memo', 'dm-int-1', 'intQA').deleted).toBe(p);
+    expect(existsSync(p)).toBe(false);
+  });
+
+  it('deletes a post-push file (own id = active id, active + source links)', () => {
+    const p = writeResourceFile('debit-memo', 'tgt-1', { id: 'tgt-1', number: 'DM-1', _zdf: { Production: { id: 'src-1', key: 'DM-1' }, intQA: { id: 'tgt-1', key: 'DM-1' } } });
+    expect(deleteResourceFileForActiveEnv('debit-memo', 'tgt-1', 'intQA').deleted).toBe(p);
+  });
+
+  it('KEEPS a file matched only via another env\'s _zdf id (and reports what it is linked to)', () => {
+    const p = writeResourceFile('debit-memo', 'prod-dm-1', { id: 'prod-dm-1', number: 'DM-1', _zdf: { Production: { id: 'prod-dm-1', key: 'DM-1' }, StagingUAT: { id: 'stg-replica', key: 'DM-9' } } });
+    expect(deleteResourceFileForActiveEnv('debit-memo', 'stg-replica', 'StagingUAT')).toEqual({ deleted: null, kept: [{ path: p, linkedTo: ['Production'] }] });
+    expect(existsSync(p)).toBe(true);
+  });
+
+  it('KEEPS another env\'s snapshot whose own id is the requested id (pulled a Production id while another env is active)', () => {
+    const p = writeResourceFile('credit-memo', 'prod-cm-1', { id: 'prod-cm-1', number: 'CM-1', _zdf: { Production: { id: 'prod-cm-1', key: 'CM-1' } } });
+    expect(deleteResourceFileForActiveEnv('credit-memo', 'prod-cm-1', 'StagingUAT').kept).toEqual([{ path: p, linkedTo: ['Production'] }]);
+    expect(existsSync(p)).toBe(true);
+  });
+
+  it('keeps the foreign snapshot but still deletes the active env\'s own file for the same id', () => {
+    const foreign = writeResourceFile('debit-memo', 'prod-dm-1', { id: 'prod-dm-1', number: 'A-DM-1', _zdf: { Production: { id: 'prod-dm-1', key: 'A-DM-1' }, StagingUAT: { id: 'stg-1', key: 'B-DM-9' } } });
+    const own = writeResourceFile('debit-memo', 'stg-1', { id: 'stg-1', number: 'B-DM-9', _zdf: { StagingUAT: { id: 'stg-1', key: 'B-DM-9' } } });
+    const r = deleteResourceFileForActiveEnv('debit-memo', 'stg-1', 'StagingUAT');
+    expect(r.deleted).toBe(own);
+    expect(existsSync(own)).toBe(false);
+    expect(existsSync(foreign)).toBe(true);
+  });
+
+  it('applies to an exact <id>.json too (id-keyed resource), and is a no-op when nothing matches', () => {
+    const p = writeResourceFile('product', 'prod-x', { id: 'prod-x', _zdf: { Production: { id: 'prod-x', key: null } } });
+    expect(deleteResourceFileForActiveEnv('product', 'prod-x', 'intQA').deleted).toBeNull();
+    expect(existsSync(p)).toBe(true);
+    expect(deleteResourceFileForActiveEnv('product', 'nope', 'intQA')).toEqual({ deleted: null, kept: [] });
   });
 });

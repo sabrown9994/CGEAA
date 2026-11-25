@@ -1,6 +1,6 @@
 import { reasonText } from './reason-text.js';
 import { apiGet, apiQuery } from '../api/client.js';
-import { writeResourceFile, deleteResourceFile, readResourceFileIfExists, resolveFilePath } from './file-io.js';
+import { writeResourceFile, deleteResourceFileForActiveEnv, readResourceFileIfExists, resolveFilePath } from './file-io.js';
 import { output } from './output.js';
 import { assertReadSuccess } from './zuora-response.js';
 import { startProgress, updateProgress, stopProgress } from './progress.js';
@@ -272,7 +272,16 @@ async function fetchAndWrite(resource: string, id: string, parent?: Parent): Pro
     if (err instanceof OverwriteRefusedError && parent === undefined) throw err;
     const status = (err as { statusCode?: number }).statusCode;
     if (status === 404) {
-      deleteResourceFile(resource, id);
+      // The record is gone in the ACTIVE env — remove only a local file holding THAT env's copy. A
+      // file linked to another env (e.g. a Production snapshot whose `_zdf.StagingUAT.id` is this
+      // id, via `create … --map-to`) is kept: a 404 here says nothing about the other tenant.
+      let active: string | undefined;
+      try { active = activeEnvName(); } catch { active = undefined; }
+      const { kept } = deleteResourceFileForActiveEnv(resource, id, active);
+      for (const k of kept) {
+        const linked = k.linkedTo.length ? k.linkedTo.join(', ') : 'another environment';
+        output.warn(`${resource} ${id} was not found (404) in ${active ?? 'the active environment'}; kept ${k.path} (file kept because it is linked to ${linked}).`);
+      }
       return null;
     }
     output.warn(`Failed to re-fetch ${resource} ${id}: ${(err as Error).message}`);

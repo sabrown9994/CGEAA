@@ -3,11 +3,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const mockGet = vi.hoisted(() => vi.fn());
 const mockQuery = vi.hoisted(() => vi.fn());
 const mockWrite = vi.hoisted(() => vi.fn());
-const mockDeleteFile = vi.hoisted(() => vi.fn());
+const mockDeleteFile = vi.hoisted(() => vi.fn(() => ({ deleted: null, kept: [] as Array<{ path: string; linkedTo: string[] }> })));
 const mockReadFile = vi.hoisted(() => vi.fn((): unknown => { throw new Error('No file found.'); }));
 const mockReadFileIfExists = vi.hoisted(() => vi.fn((): unknown => undefined));
 vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiQuery: mockQuery, setDebug: vi.fn() }));
-vi.mock('../../helpers/file-io.js', () => ({ writeResourceFile: mockWrite, deleteResourceFile: mockDeleteFile, readResourceFile: mockReadFile, readResourceFileIfExists: mockReadFileIfExists, resolveFilePath: (r: string, n: string) => `out/${r}/${n}.json` }));
+vi.mock('../../helpers/file-io.js', () => ({ writeResourceFile: mockWrite, deleteResourceFileForActiveEnv: mockDeleteFile, readResourceFile: mockReadFile, readResourceFileIfExists: mockReadFileIfExists, resolveFilePath: (r: string, n: string) => `out/${r}/${n}.json` }));
 vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: vi.fn() } }));
 vi.mock('../../auth/config.js', () => ({ getActiveEnv: () => ({ isProduction: false, name: 'sandbox' }) }));
 
@@ -741,7 +741,8 @@ describe('resolveAndSync top-level return value (drives pull command success/exi
     mockGet.mockRejectedValueOnce(Object.assign(new Error('not found'), { statusCode: 404 }));
     const result = await resolveAndSync('account', 'ACC-DELETED', 'pull', new Set());
     expect(result).toBe(false);
-    expect(mockDeleteFile).toHaveBeenCalledWith('account', 'ACC-DELETED');
+    // 404 cleanup is scoped to the ACTIVE env's file (fix wave D1) — the active env name is passed.
+    expect(mockDeleteFile).toHaveBeenCalledWith('account', 'ACC-DELETED', 'sandbox');
   });
 
   it('returns true for a successful top-level pull with no dependency traversal errors', async () => {
