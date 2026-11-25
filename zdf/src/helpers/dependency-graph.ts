@@ -124,9 +124,10 @@ class OverwriteRefusedError extends Error {}
  * natural-key filename, and natural keys (invoice/memo numbers, account numbers) can coincide across
  * tenants — so a StagingUAT pull can silently replace a Production snapshot's content (only `_zdf`
  * accumulates). Refuses when the existing file at the write path holds ANOTHER env's data: it has a
- * `_zdf` map, its own id equals `_zdf[X].id` for some env X ≠ active, and it has no `_zdf[active]`
- * entry. Files without `_zdf` (hand-made / pre-existing), same-env re-pulls, and files already
- * mapped into the active env (e.g. re-fetched by a cross-tenant push) are never blocked. `--force`
+ * `_zdf` map, its own id equals `_zdf[X].id` for some env X ≠ active, and its `_zdf[active].id` is
+ * not the incoming record's id. Files without `_zdf` (hand-made / pre-existing) and files whose
+ * `_zdf[active].id` IS the incoming record (same-env re-pull; re-pull after a cross-tenant push into
+ * this tenant) are never blocked. `--force`
  * proceeds with a warning.
  */
 function guardForeignSnapshot(resource: string, id: string, record: Record<string, unknown>, active: string): void {
@@ -136,7 +137,13 @@ function guardForeignSnapshot(resource: string, id: string, record: Record<strin
   const map = (existing as Record<string, unknown>)[ENV_MAP_KEY];
   if (!map || typeof map !== 'object' || Array.isArray(map)) return;
   const envMap = map as Record<string, unknown>;
-  if (envMap[active] !== undefined && envMap[active] !== null) return;
+  // Skip ONLY when the file already maps the active env to THIS very record (same-env re-pull, or a
+  // re-pull after a push into this tenant). Any other `_zdf[active]` — a different id (e.g. a replica
+  // linked via `create … --map-to`, while an unrelated memo here shares the number) or no id at all —
+  // must not disable the guard, or that link and the snapshot content would be silently replaced.
+  const activeEntry = envMap[active];
+  const incomingId = recordId(record) ?? id;
+  if (activeEntry && typeof activeEntry === 'object' && (activeEntry as Record<string, unknown>)['id'] === incomingId) return;
   const ownId = recordId(existing as Record<string, unknown>);
   if (!ownId) return;
   const holder = Object.keys(envMap).find((env) => {

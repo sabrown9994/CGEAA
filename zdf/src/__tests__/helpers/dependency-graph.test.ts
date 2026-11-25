@@ -690,6 +690,26 @@ describe('pull overwrite guard (AC-6) — fetchAndWrite', () => {
     await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).resolves.toBe(true);
   });
 
+  it('a _zdf[active] entry mapping a DIFFERENT id does not disable the guard (post --map-to collision)', async () => {
+    mockReadFileIfExists.mockReturnValueOnce({ ...prodFile(), _zdf: { prod: { id: 'prod-abc', key: 'ACG1' }, sandbox: { id: 'sbx-linked', key: 'ACG1' } } });
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-other', accountNumber: 'ACG1' }, success: true });
+    await expect(resolveAndSync('account', 'sbx-other', 'pull', new Set())).rejects.toThrow('holds prod data');
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('an empty _zdf[active] object does not disable the guard', async () => {
+    mockReadFileIfExists.mockReturnValueOnce({ ...prodFile(), _zdf: { prod: { id: 'prod-abc', key: 'ACG1' }, sandbox: {} } });
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).rejects.toThrow('holds prod data');
+  });
+
+  it('same-env re-pull whose _zdf[active].id equals the incoming id is allowed', async () => {
+    mockReadFileIfExists.mockReturnValueOnce({ ...prodFile(), _zdf: { prod: { id: 'prod-abc', key: 'ACG1' }, sandbox: { id: 'sbx-1', key: 'ACG1' } } });
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    mockQuery.mockResolvedValue([]);
+    await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).resolves.toBe(true);
+  });
+
   it('not applied to non-cross-tenant resources (contact)', async () => {
     mockReadFileIfExists.mockReturnValue({ id: 'prod-c', _zdf: { prod: { id: 'prod-c', key: null } } });
     mockGet.mockResolvedValueOnce({ id: 'CON-001', success: true });

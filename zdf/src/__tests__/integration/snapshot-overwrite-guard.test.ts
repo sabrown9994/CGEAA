@@ -125,6 +125,62 @@ describe('pull overwrite guard (AC-6)', () => {
     expect(fileAt(tmpDir, 'debit-memos', 'DM-1.json')['id']).toBe('prod-dm-1');
   });
 
+  // Fix round 1: a `_zdf[active]` entry only disables the guard when it maps THIS incoming record.
+  const MAPPED_SNAPSHOT = {
+    ...PROD_SNAPSHOT,
+    _zdf: { Production: { id: 'prod-dm-1', key: 'DM-1' }, StagingUAT: { id: 'stg-9', key: 'DM-STG-9' } },
+  };
+
+  it('REFUSES after --map-to linked the snapshot to a StagingUAT replica (stg-9) and an UNRELATED StagingUAT memo also numbered DM-1 (stg-dm-1) is pulled — file byte-identical', async () => {
+    writeResourceFile('debit-memo', 'prod-dm-1', MAPPED_SNAPSHOT);
+    const path = join(tmpDir, 'debit-memos', 'DM-1.json');
+    const before = readFileSync(path, 'utf-8');
+    routeStagingDebitMemo();
+
+    await expect(run('pull', 'debit-memo', 'stg-dm-1')).rejects.toThrow('exit 1');
+
+    expect(mockOutput.error).toHaveBeenCalledWith(
+      `${path} holds Production data; pulling from StagingUAT would overwrite it. Use --output-dir <path> or --force.`
+    );
+    expect(readFileSync(path, 'utf-8')).toBe(before);
+  });
+
+  it('the post---map-to collision is allowed with --force, with the warning', async () => {
+    writeResourceFile('debit-memo', 'prod-dm-1', MAPPED_SNAPSHOT);
+    const path = join(tmpDir, 'debit-memos', 'DM-1.json');
+    routeStagingDebitMemo();
+
+    await run('--force', 'pull', 'debit-memo', 'stg-dm-1');
+
+    expect(fileAt(tmpDir, 'debit-memos', 'DM-1.json')['id']).toBe('stg-dm-1');
+    expect(mockOutput.warn).toHaveBeenCalledWith(expect.stringContaining(`${path} previously held Production data`));
+    expect(mockOutput.error).not.toHaveBeenCalled();
+  });
+
+  it('an EMPTY _zdf[active] object does not disable the guard', async () => {
+    writeResourceFile('debit-memo', 'prod-dm-1', { ...PROD_SNAPSHOT, _zdf: { Production: { id: 'prod-dm-1', key: 'DM-1' }, StagingUAT: {} } });
+    const before = readFileSync(join(tmpDir, 'debit-memos', 'DM-1.json'), 'utf-8');
+    routeStagingDebitMemo();
+
+    await expect(run('pull', 'debit-memo', 'stg-dm-1')).rejects.toThrow('exit 1');
+    expect(readFileSync(join(tmpDir, 'debit-memos', 'DM-1.json'), 'utf-8')).toBe(before);
+  });
+
+  it('pulling the --map-to replica ITSELF (incoming id = _zdf[active].id) is allowed — the file maps this record', async () => {
+    writeResourceFile('debit-memo', 'prod-dm-1', MAPPED_SNAPSHOT);
+    mockApiGet.mockImplementation(async (url: string) => {
+      if (url === '/v1/debit-memos/stg-9') return { success: true, id: 'stg-9', number: 'DM-1' };
+      if (url === '/v1/debit-memos/stg-9/items') return { items: [] };
+      throw new Error(`unexpected GET ${url}`);
+    });
+
+    await run('pull', 'debit-memo', 'stg-9');
+    expect(mockOutput.error).not.toHaveBeenCalled();
+    expect(fileAt(tmpDir, 'debit-memos', 'DM-1.json')['_zdf']).toEqual({
+      Production: { id: 'prod-dm-1', key: 'DM-1' }, StagingUAT: { id: 'stg-9', key: 'DM-1' },
+    });
+  });
+
   it('does NOT block a file with no _zdf map (hand-made / pre-existing)', async () => {
     writeResourceFile('debit-memo', 'whatever', { id: 'prod-dm-1', number: 'DM-1', note: 'hand-made' });
     routeStagingDebitMemo();
