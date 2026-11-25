@@ -14,6 +14,7 @@ import { register as registerOrders } from './commands/orders.js';
 import { register as registerInvoices } from './commands/invoices.js';
 import { register as registerCreditMemos } from './commands/credit-memos.js';
 import { register as registerDebitMemos } from './commands/debit-memos.js';
+import { register as registerMemoActions } from './commands/memo-actions.js';
 import { register as registerBillRuns } from './commands/bill-runs.js';
 import { register as registerTemplates } from './commands/templates.js';
 
@@ -79,6 +80,7 @@ Run 'cgeaa zuora <command> --help' (e.g. 'cgeaa zuora pull --help') to see the r
   registerInvoices(program);
   registerCreditMemos(program);
   registerDebitMemos(program);
+  registerMemoActions(program);
   registerBillRuns(program);
   registerTemplates(program);
 
