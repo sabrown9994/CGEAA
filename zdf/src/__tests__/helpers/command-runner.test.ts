@@ -3,9 +3,11 @@ import { Command } from 'commander';
 
 const mockSetDebug = vi.hoisted(() => vi.fn());
 const mockSetMaxRows = vi.hoisted(() => vi.fn());
+const mockSetZuoraVersion = vi.hoisted(() => vi.fn());
 vi.mock('../../api/client.js', () => ({
   setDebug: mockSetDebug,
   setMaxRows: mockSetMaxRows,
+  setZuoraVersion: mockSetZuoraVersion,
   APIQUERY_MAX_ROWS: 5000,
 }));
 
@@ -41,6 +43,7 @@ function makeProgram(): Command {
     .option('--max-items <n>')
     .option('--no-caps')
     .option('--unbounded')
+    .option('--zuora-version <v>')
     .option('-y, --yes');
   p.command('run').action(() => runCommand(p, async () => {})());
   return p;
@@ -116,5 +119,14 @@ describe('runCommand fail-safe when no command context is recorded (getInvokedCo
     mockGetActiveEnv.mockReturnValue({ isProduction: false, name: 'sandbox' });
     await makeProgram().parseAsync(['node', 'zdf', 'run']);
     expect(mockConfirmProduction).not.toHaveBeenCalled();
+  });
+});
+
+describe('runCommand zuora-version wiring', () => {
+  it('runCommand applies --zuora-version from program opts and resets it to undefined when absent', async () => {
+    await makeProgram().parseAsync(['node', 'zdf', '--zuora-version', '330.0', 'run']);
+    expect(mockSetZuoraVersion).toHaveBeenLastCalledWith('330.0');
+    await makeProgram().parseAsync(['node', 'zdf', 'run']);
+    expect(mockSetZuoraVersion).toHaveBeenLastCalledWith(undefined);
   });
 });

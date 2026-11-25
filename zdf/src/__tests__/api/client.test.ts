@@ -24,13 +24,13 @@ vi.mock('../../auth/token.js', () => ({ ensureToken: mockEnsureToken }));
 const mockWarn = vi.hoisted(() => vi.fn());
 vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: mockWarn } }));
 
-import { apiGet, apiPost, apiPut, apiPatch, apiDelete, apiQuery, APIQUERY_MAX_ROWS, setMaxRows, extractZuoraErrors } from '../../api/client.js';
+import { apiGet, apiPost, apiPut, apiPatch, apiDelete, apiQuery, APIQUERY_MAX_ROWS, setMaxRows, extractZuoraErrors, setZuoraVersion, getZuoraVersion, zuoraVersionAtLeast } from '../../api/client.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
   mockEnsureToken.mockImplementation(async () => 'tok');
 });
-afterEach(() => { setMaxRows(APIQUERY_MAX_ROWS); });
+afterEach(() => { setMaxRows(APIQUERY_MAX_ROWS); setZuoraVersion(undefined); delete process.env.ZDF_ZUORA_VERSION; });
 
 describe('apiGet', () => {
   it('calls GET with correct path and auth header', async () => {
@@ -365,5 +365,49 @@ describe('handleAxiosError message selection via request()', () => {
     expect(rejection.message).toMatch(/HTTP 500:/);
     expect(rejection.message.length).toBeLessThan(600); // snippet + "HTTP 500: " + "..."
     expect(rejection.message).toMatch(/\.\.\.$/); // ends with ellipsis
+  });
+});
+
+describe('zuora-version header', () => {
+  it('sends no zuora-version header when unset (headers exactly Authorization+Content-Type)', async () => {
+    mockRequest.mockResolvedValue({ data: {} });
+    await apiGet('/v1/x');
+    expect(mockRequest.mock.calls[0][0].headers).toEqual({
+      Authorization: 'Bearer tok',
+      'Content-Type': 'application/json',
+    });
+  });
+
+  it('sends zuora-version from setZuoraVersion', async () => {
+    mockRequest.mockResolvedValue({ data: {} });
+    setZuoraVersion('330.0');
+    await apiGet('/v1/x');
+    expect(mockRequest.mock.calls[0][0].headers['zuora-version']).toBe('330.0');
+  });
+
+  it('falls back to ZDF_ZUORA_VERSION env', async () => {
+    mockRequest.mockResolvedValue({ data: {} });
+    process.env.ZDF_ZUORA_VERSION = '315.0';
+    await apiGet('/v1/x');
+    expect(mockRequest.mock.calls[0][0].headers['zuora-version']).toBe('315.0');
+  });
+
+  it('override beats env', async () => {
+    process.env.ZDF_ZUORA_VERSION = '315.0';
+    setZuoraVersion('330.0');
+    expect(getZuoraVersion()).toBe('330.0');
+  });
+
+  it('empty env string is treated as unset', () => {
+    process.env.ZDF_ZUORA_VERSION = '';
+    expect(getZuoraVersion()).toBeUndefined();
+  });
+
+  it('zuoraVersionAtLeast(330) true for "330.0", false for "300.0" and unset', () => {
+    expect(zuoraVersionAtLeast(330)).toBe(false);
+    setZuoraVersion('330.0');
+    expect(zuoraVersionAtLeast(330)).toBe(true);
+    setZuoraVersion('300.0');
+    expect(zuoraVersionAtLeast(330)).toBe(false);
   });
 });

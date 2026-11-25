@@ -11,6 +11,24 @@ export function setDebug(enabled: boolean): void {
   debugEnabled = enabled;
 }
 
+let zuoraVersionOverride: string | undefined;
+
+export function setZuoraVersion(v: string | undefined): void {
+  zuoraVersionOverride = v;
+}
+
+export function getZuoraVersion(): string | undefined {
+  const v = zuoraVersionOverride ?? process.env.ZDF_ZUORA_VERSION;
+  return v === undefined || v === '' ? undefined : v;
+}
+
+export function zuoraVersionAtLeast(min: number): boolean {
+  const v = getZuoraVersion();
+  if (v === undefined) return false;
+  const n = parseFloat(v);
+  return !Number.isNaN(n) && n >= min;
+}
+
 function log(...args: unknown[]): void {
   if (debugEnabled) console.error('[zdf:debug]', ...args);
 }
@@ -28,6 +46,7 @@ async function request<T>(method: string, path: string, data?: unknown): Promise
     log(`→ ${method} ${env.baseUrl}${path}`);
     if (data !== undefined) log('  request body:', JSON.stringify(data, null, 2));
 
+    const zuoraVersion = getZuoraVersion();
     const response = await client.request<T>({
       method,
       url: path,
@@ -35,6 +54,7 @@ async function request<T>(method: string, path: string, data?: unknown): Promise
       headers: {
         Authorization: `Bearer ${bearerToken}`,
         'Content-Type': 'application/json',
+        ...(zuoraVersion ? { 'zuora-version': zuoraVersion } : {}),
       },
     });
     log(`← ${response.status} ${method} ${path}`);

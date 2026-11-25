@@ -30,6 +30,7 @@ export function buildProgram(): Command {
     // full help dump.
     .showHelpAfterError("Run 'cgeaa zuora' (or 'cgeaa zuora <command> --help') for usage.")
     .option('--debug', 'print every HTTP request URL and response body')
+    .option('--zuora-version <v>', 'send a zuora-version header (e.g. 330.0) on every request')
     .option('--no-dependency', 'skip dependency tree traversal')
     .option('--max-rows <n>', 'override the apiQuery pagination row cap for this run')
     .option('--max-nodes <n>', 'override the dependency traversal node ceiling for this run')

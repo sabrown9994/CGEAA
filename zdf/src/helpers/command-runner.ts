@@ -3,7 +3,7 @@ import { getActiveEnv } from '../auth/config.js';
 import { confirmProduction } from './production-guard.js';
 import { decideProductionPolicy, getInvokedCommand } from './command-policy.js';
 import { output } from './output.js';
-import { setDebug, setMaxRows, APIQUERY_MAX_ROWS } from '../api/client.js';
+import { setDebug, setZuoraVersion, setMaxRows, APIQUERY_MAX_ROWS } from '../api/client.js';
 import {
   setNoDependency,
   setMaxTraversalNodes,
@@ -20,6 +20,8 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
     const noDep = opts.dependency === false;
     const noCaps = opts.caps === false || opts.unbounded === true;
     setDebug(!!debug);
+    // Unconditional (undefined when absent) so a prior invocation's version never leaks.
+    setZuoraVersion(opts.zuoraVersion as string | undefined);
     setNoDependency(noDep);
 
     if (noCaps) {
