@@ -10,6 +10,7 @@ import { resolveAndSync, getLastPulledPath } from '../helpers/dependency-graph.j
 import { resolveTargetId, matchInvoiceItems, crossTenantKeyValue } from '../helpers/upsert.js';
 import { stripEnvMap, activeEnvName, getEnvEntry, setEnvEntry } from '../helpers/env-map.js';
 import { toMemoCreateBody } from '../helpers/create-shape.js';
+import { registerListMemos } from '../helpers/list-memos.js';
 import { getOrCreate, capturePriorEnvMap, carryForwardEnvMap, carryForwardEnvMapToFile, deleteStaleSourceFile } from '../helpers/upsert-command.js';
 
 const RESOURCE = 'debit-memo';
@@ -60,6 +61,7 @@ function resolveTargetInvoiceKey(sourceInvoiceId: string): string {
 }
 
 export function register(program: Command): void {
+  registerListMemos(program, 'debit');
   const pullCmd = getOrCreate(program, 'pull', 'Fetch a resource from Zuora');
   const createCmd = getOrCreate(program, 'create', 'Create a resource in Zuora from a local file');
   const pushCmd = getOrCreate(program, 'push', 'Update a resource in Zuora from a local file');

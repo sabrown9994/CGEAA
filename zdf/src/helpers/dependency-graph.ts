@@ -1,3 +1,4 @@
+import { reasonText } from './reason-text.js';
 import { apiGet, apiQuery } from '../api/client.js';
 import { writeResourceFile, deleteResourceFile } from './file-io.js';
 import { output } from './output.js';
@@ -53,7 +54,7 @@ function recordDependencyFailure(parent: Parent, dependent: string, err: unknown
   dependencyFailures.push({
     parent: `${parent.resource} ${parent.id}`,
     dependent,
-    reason: err instanceof Error ? err.message : String(err),
+    reason: reasonText(err),
   });
 }
 

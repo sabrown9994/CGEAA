@@ -16,6 +16,7 @@ vi.mock('../../helpers/dependency-graph.js', () => ({
   isNoDependency: vi.fn().mockReturnValue(false),
   setMaxTraversalNodes: vi.fn(),
   setMaxItems: vi.fn(),
+  getMaxItems: vi.fn(() => 5000),
   MAX_TRAVERSAL_NODES: 500,
   FETCH_ALL_ITEMS_MAX: 5000,
 }));
@@ -346,6 +347,70 @@ describe('zdf delete credit-memo', () => {
     ).rejects.toThrow('exit');
     expect(mockPut).not.toHaveBeenCalled();
     expect(mockDelete).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+});
+
+describe('zdf list credit-memos', () => {
+  const ACC = 'a'.repeat(32);
+  const BR = 'b'.repeat(32);
+  let logs: string[];
+  beforeEach(() => {
+    logs = [];
+    vi.spyOn(console, 'log').mockImplementation((...a: unknown[]) => { logs.push(a.join(' ')); });
+  });
+  const run = (...args: string[]) => makeProgram().parseAsync(['node', 'zdf', 'list', 'credit-memos', ...args]);
+
+  it('resolves an account number to its id and lists memo lines without writing files', async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === '/v1/accounts/A-1') return { basicInfo: { id: ACC } };
+      if (url.startsWith('/v1/credit-memos?')) return { creditMemos: [{ number: 'M-1', status: 'Posted', amount: 10, taxAmount: 1, unappliedAmount: 7 }] };
+      throw new Error('unexpected ' + url);
+    });
+    await run('--account', 'A-1');
+    expect(mockGet).toHaveBeenCalledWith(expect.stringContaining('/v1/credit-memos?accountId=' + ACC));
+    expect(logs[0]).toContain('unapplied');
+    expect(logs.some((l) => l.includes('M-1') && l.includes('Posted') && l.includes('10') && l.includes('1') && l.includes('7'))).toBe(true);
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('uses a 32-hex account directly, maps --date to the right query param, follows nextPage', async () => {
+    mockGet
+      .mockResolvedValueOnce({ creditMemos: [{ number: 'M-1', status: 'Posted' }], nextPage: 'https://rest.zuora.com/v1/credit-memos?page=2' })
+      .mockResolvedValueOnce({ creditMemos: [{ number: 'M-2', status: 'Draft' }] });
+    await run('--account', ACC, '--date', '2026-01-31');
+    expect(mockGet).toHaveBeenNthCalledWith(1, expect.stringContaining('creditMemoDate=2026-01-31'));
+    expect(mockGet).toHaveBeenNthCalledWith(2, '/v1/credit-memos?page=2');
+    expect(logs.join('\n')).toContain('M-2');
+  });
+
+  it('filters client-side by --status and --source-id (BR number resolved to id)', async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === '/v1/bill-runs/BR-0001') return { id: BR };
+      return { creditMemos: [
+        { number: 'KEEP', status: 'Posted', sourceId: BR },
+        { number: 'WRONGSRC', status: 'Posted', sourceId: 'x' },
+        { number: 'WRONGSTATUS', status: 'Draft', sourceId: BR },
+      ] };
+    });
+    await run('--account', ACC, '--source-id', 'BR-0001', '--status', 'Posted');
+    const out = logs.join('\n');
+    expect(out).toContain('KEEP');
+    expect(out).not.toContain('WRONGSRC');
+    expect(out).not.toContain('WRONGSTATUS');
+  });
+
+  it('rejects a malformed --date before any request', async () => {
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    await expect(run('--account', ACC, '--date', '01/31/2026')).rejects.toThrow('exit');
+    expect(mockGet).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('requires --account', async () => {
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    await expect(run()).rejects.toThrow('exit');
+    expect(mockGet).not.toHaveBeenCalled();
     exitSpy.mockRestore();
   });
 });

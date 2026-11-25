@@ -533,6 +533,24 @@ describe('rulesBillRun — child-lookup failures warn and continue instead of ab
   });
 });
 
+describe('dependency failure reason text', () => {
+  it('shows the server message for a thrown Zuora error object, never [object Object]', async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === '/v1/bill-runs/BR-006') return { id: 'BR-006', accountId: 'ACC-001', billRunNumber: 'BR-NUM-006', success: true };
+      if (url.startsWith('/v1/credit-memos?sourceId=')) return { creditMemos: [] };
+      return {};
+    });
+    mockQuery.mockImplementation(async (zoql: string) => {
+      if (zoql.includes('FROM Invoice')) throw { statusCode: 400, message: 'invalid type: invoice', errors: [] };
+      return [];
+    });
+    await resolveAndSync('bill-run', 'BR-006', 'pull', new Set(['account:ACC-001']));
+    const msg = (output.warn as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(msg).toContain('invalid type: invoice');
+    expect(msg).not.toContain('[object Object]');
+  });
+});
+
 describe('resolveAndSync read-response guard', () => {
   it('does not write when the body has a populated reasons array (200-with-error)', async () => {
     mockGet.mockResolvedValueOnce({
