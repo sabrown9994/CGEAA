@@ -28,9 +28,9 @@ export async function resolveMemo(kind: MemoKind, key: string): Promise<Rec> {
 
 /**
  * PUT for a NON-IDEMPOTENT write (post / apply / unapply). A definite refusal — a 4xx response
- * (client.ts throws `{ statusCode, message, errors }`) or a 200 `success:false` (left to the
- * caller's `assertSuccess`) — is rethrown/returned untouched. Anything else thrown (a transport
- * error with no response, a timeout, or an HTTP 5xx) means Zuora may have committed the write,
+ * other than 408 (client.ts throws `{ statusCode, message, errors }`) or a 200 `success:false`
+ * (left to the caller's `assertSuccess`) — is rethrown/returned untouched. Anything else thrown (a
+ * transport error with no response, a timeout incl. HTTP 408, or an HTTP 5xx) means Zuora may have committed the write,
  * so the error is rethrown with the original reason plus `hint`, telling the user what to
  * re-check before re-running (a blind re-run could double-apply or hit an already-Posted memo).
  */
@@ -39,7 +39,8 @@ export async function putNonIdempotent(path: string, body: unknown, hint: string
     return await apiPut<ZuoraWriteResponse>(path, body);
   } catch (e) {
     const status = (e as { statusCode?: unknown } | null)?.statusCode;
-    if (typeof status === 'number' && status >= 400 && status < 500) throw e;
+    // 408 is the exception: a proxy/gateway can send it after the backend already committed.
+    if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408) throw e;
     throw new Error(`${reasonText(e)}\n${hint}`);
   }
 }

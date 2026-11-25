@@ -393,6 +393,20 @@ describe.each([
     expect(errOut()).toContain('amount exceeds balance');
     expect(errOut()).not.toMatch(HINT);
   });
+
+  it('HTTP 408 (a proxy timeout; the backend may have committed) -> hint like a transport failure, exit 1 (questionable #9)', async () => {
+    mockPut.mockRejectedValue({ statusCode: 408, message: 'Request Timeout', errors: [] });
+    expect(await run(argv())).toBe(1);
+    expect(errOut()).toMatch(HINT);
+    expect(errOut()).toContain('Request Timeout');
+  });
+
+  it('HTTP 409 stays a definite refusal (no hint)', async () => {
+    mockPut.mockRejectedValue({ statusCode: 409, message: 'Conflict', errors: [] });
+    expect(await run(argv())).toBe(1);
+    expect(errOut()).toContain('Conflict');
+    expect(errOut()).not.toMatch(HINT);
+  });
 });
 
 describe('post: PUT failure classification', () => {
