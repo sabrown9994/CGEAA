@@ -47,7 +47,7 @@ describe('listBillRunDocuments', () => {
   it('collects invoices, credit memos and filtered debit memos', async () => {
     mockQuery.mockResolvedValue([{ Id: 'i1', InvoiceNumber: 'INV1' }]);
     mockGet.mockImplementation(async (u: string) => {
-      if (u.startsWith('/v1/credit-memos')) return { creditMemos: [{ id: 'c1', memoNumber: 'CM1' }] };
+      if (u.startsWith('/v1/credit-memos')) return { creditMemos: [{ id: 'c1', memoNumber: 'CM1', sourceId: 'BR-1' }] };
       return { debitmemos: [
         { id: 'd1', memoNumber: 'DM1', sourceId: 'BR-1', sourceType: 'BillRun' },
         { id: 'd2', memoNumber: 'DM2', sourceId: 'OTHER' },
@@ -68,8 +68,8 @@ describe('listBillRunDocuments pagination', () => {
   it('returns rows from a two-page credit-memo response', async () => {
     mockQuery.mockResolvedValue([]);
     mockGet.mockImplementation(async (u: string) => {
-      if (u.includes('page=2')) return { creditMemos: [{ id: 'c2', memoNumber: 'CM2' }] };
-      if (u.startsWith('/v1/credit-memos')) return { creditMemos: [{ id: 'c1', memoNumber: 'CM1' }], nextPage: 'https://x/v1/credit-memos?page=2' };
+      if (u.includes('page=2')) return { creditMemos: [{ id: 'c2', memoNumber: 'CM2', sourceId: 'brid' }] };
+      if (u.startsWith('/v1/credit-memos')) return { creditMemos: [{ id: 'c1', memoNumber: 'CM1', sourceId: 'BR-1' }], nextPage: 'https://x/v1/credit-memos?page=2' };
       return { debitMemos: [] };
     });
     const r = await listBillRunDocuments('brid', 'BR-1');
@@ -85,5 +85,32 @@ describe('listBillRunDocuments pagination', () => {
     });
     await listBillRunDocuments('brid', 'BR-1');
     expect(mockWarn).toHaveBeenCalledWith(expect.stringMatching(/truncated.*incomplete/));
+  });
+});
+
+describe('fix wave D5/D6', () => {
+  it('credit memos need a POSITIVE sourceId match (number or id); memos without one get one aggregate warning', async () => {
+    mockQuery.mockResolvedValue([]);
+    mockGet.mockImplementation(async (u: string) => (u.startsWith('/v1/credit-memos')
+      ? { creditMemos: [
+        { id: 'c1', memoNumber: 'CM1', sourceId: 'BR-1' },
+        { id: 'c2', memoNumber: 'CM2', sourceId: 'brid' },
+        { id: 'c3', memoNumber: 'CM-OTHER', sourceId: 'BR-2' },
+        { id: 'c4', memoNumber: 'CM-M1' },
+        { id: 'c5', memoNumber: 'CM-M2', sourceId: '' },
+      ] }
+      : { debitMemos: [] }));
+    const r = await listBillRunDocuments('brid', 'BR-1');
+    expect(r.creditMemos.map((c) => c.number)).toEqual(['CM1', 'CM2']);
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    expect(mockWarn).toHaveBeenCalledWith('2 credit memos had no sourceId and were not attributed to this bill run — verify in Zuora');
+  });
+
+  it('a non-array list value is a readable error naming the endpoint and key', async () => {
+    mockQuery.mockResolvedValue([]);
+    mockGet.mockImplementation(async (u: string) => (u.startsWith('/v1/credit-memos') ? { creditMemos: { id: 'x' } } : { debitMemos: [] }));
+    await expect(listBillRunDocuments('brid', 'BR-1')).rejects.toThrow(
+      "unexpected response shape from /v1/credit-memos: expected an array under 'creditMemos'"
+    );
   });
 });

@@ -169,3 +169,40 @@ describe('zdf delete bill-run (removed)', () => {
     expect(hasBillRun).toBe(false);
   });
 });
+
+describe('zdf create bill-run — failures after billing executed (fix wave D4, questionable #8)', () => {
+  const run = (...extra: string[]) => makeProgram().parseAsync(['node', 'zdf', 'create', 'bill-run', 'n', ...extra]);
+  beforeEach(() => {
+    mockRead.mockReturnValue({ targetDate: '2026-01-31' });
+    mockPost.mockResolvedValue({ success: true, id: 'brid' });
+  });
+
+  it('a document-lookup failure after a completed run warns "WAS created … Do NOT re-run" and exits 0', async () => {
+    mockWait.mockResolvedValue({ status: 'Completed', billRunNumber: 'BR-9' });
+    mockList.mockRejectedValue({ statusCode: 500, message: 'ZOQL busy', errors: [] });
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((c?: number) => { throw new Error(`exit ${c}`); }) as never);
+    await run();
+    expect(exitSpy).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+    const w = mockWarn.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(w).toContain('Bill run BR-9 (id brid) WAS created and executed; could not list the documents it generated (HTTP 500: ZOQL busy)');
+    expect(w).toContain('Do NOT re-run `create bill-run`');
+    expect(w).toContain('list credit-memos --account <account> --source-id BR-9');
+  });
+
+  it('a waitForBillRun failure (lost contact) is still a deliberate non-zero exit naming the id', async () => {
+    mockWait.mockRejectedValue(new Error('Lost contact with bill run brid after 4 consecutive poll failures: x. The bill run was created'));
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((c?: number) => { throw new Error(`exit ${c}`); }) as never);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(run()).rejects.toThrow('exit 1');
+    exitSpy.mockRestore(); errSpy.mockRestore();
+  });
+
+  it.each(['ERROR', 'error'])('a case-variant %s status fails the command like "Error"', async (s) => {
+    mockWait.mockResolvedValue({ status: s, billRunNumber: 'BR-9', errorMessage: 'boom' });
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((c?: number) => { throw new Error(`exit ${c}`); }) as never);
+    await expect(run()).rejects.toThrow('exit 1');
+    expect(mockList).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+});

@@ -456,6 +456,17 @@ describe('zdf list credit-memos pagination and key casing', () => {
     expect(warn.mock.calls.join(' ')).toContain('nextPage repeated');
     warn.mockRestore();
   });
+
+  it('a non-array list value is a readable error naming the endpoint, not "page is not iterable" (fix wave D5)', async () => {
+    mockGet.mockResolvedValue({ creditMemos: { number: 'M' } });
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(run()).rejects.toThrow('exit');
+    const err = errSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+    exitSpy.mockRestore(); errSpy.mockRestore();
+    expect(err).toContain("unexpected response shape from /v1/credit-memos: expected an array under 'creditMemos'");
+    expect(err).not.toMatch(/is not iterable/);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------

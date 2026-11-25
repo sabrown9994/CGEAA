@@ -57,11 +57,25 @@ export function register(program: Command): void {
         const run = await waitForBillRun(res.id);
         const status = String(run['status'] ?? '');
         const number = String(run['billRunNumber'] ?? res.billRunNumber ?? res.id);
-        if (status === 'Error') {
+        // Case-insensitive, like isTerminalStatus — an `ERROR` variant must fail, not count as settled.
+        if (status.toLowerCase() === 'error') {
           const text = (run['errorMessage'] ?? run['message'] ?? run['errorCode']) as unknown;
           throw new Error(`Bill run ${number} failed: ${text !== undefined ? reasonText(text) : reasonText(run)}`);
         }
-        const docs = await listBillRunDocuments(res.id, number === res.id ? undefined : number);
+        // The bill run has EXECUTED by now: a failed document lookup must not look like a failed
+        // command (a CI retry / user re-run would bill again). Warn loudly and exit 0.
+        let docs: Awaited<ReturnType<typeof listBillRunDocuments>>;
+        try {
+          docs = await listBillRunDocuments(res.id, number === res.id ? undefined : number);
+        } catch (e) {
+          output.warn(
+            `Bill run ${number} (id ${res.id}) WAS created and executed; could not list the documents it generated ` +
+            `(${reasonText(e)}). Do NOT re-run \`create bill-run\`. Find them with ` +
+            `\`list credit-memos --account <account> --source-id ${number}\` (and \`list debit-memos\`, or the ` +
+            `bill run's invoices in Zuora).`
+          );
+          return;
+        }
         const fmt = (label: string, d: DocRef[]) =>
           `${d.length} ${label}(s)${d.length ? `: ${d.map((x) => x.number || x.id).join(', ')}` : ''}`;
         const settled = isTerminalStatus(status);

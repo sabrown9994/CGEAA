@@ -194,7 +194,7 @@ describe('ADVERSARIAL waitForBillRun / listBillRunDocuments', () => {
   });
 
   it('pagination: cycle stops, and page cap (10) marks the lookup truncated', async () => {
-    mockApiGet.mockImplementation(async (url: string) => ({ creditMemos: [{ id: url, memoNumber: 'x' }], debitMemos: [], nextPage: `${url}&n=1` }));
+    mockApiGet.mockImplementation(async (url: string) => ({ creditMemos: [{ id: url, memoNumber: 'x', sourceId: 'BR-1' }], debitMemos: [], nextPage: `${url}&n=1` }));
     const docs = await listBillRunDocuments('br-id', 'BR-1');
     expect(docs.creditMemos.length).toBe(10);
     expect(mockOutput.warn.mock.calls.some((c) => /truncated/.test(String(c[0])))).toBe(true);

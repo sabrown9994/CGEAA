@@ -3,6 +3,7 @@ import { apiGet } from '../api/client.js';
 import { output } from './output.js';
 import { runCommand } from './command-runner.js';
 import { getMaxItems } from './dependency-graph.js';
+import { listByKey } from './list-shape.js';
 import { getOrCreate } from './upsert-command.js';
 
 type Rec = Record<string, unknown>;
@@ -64,9 +65,7 @@ async function listMemos(k: MemoKind, opts: Opts): Promise<void> {
     const res: Rec = await apiGet<Rec>(url);
     // Zuora's list key casing is not uniform (e.g. `debitmemos`); match case-insensitively.
     // Task 13 verifies the real casing live.
-    const wanted = k.listKey.toLowerCase();
-    const key = Object.keys(res).find((x) => x.toLowerCase() === wanted);
-    const page = (key ? (res[key] as Rec[] | undefined) : undefined) ?? [];
+    const page = listByKey(res, k.listKey, url);
     for (const m of page) {
       if (scanned >= max) { truncated = true; break; }
       scanned += 1;

@@ -2,6 +2,7 @@ import { apiGet, apiQuery } from '../api/client.js';
 import { output } from './output.js';
 import { reasonText } from './reason-text.js';
 import { getMaxItems } from './dependency-graph.js';
+import { listByKey } from './list-shape.js';
 
 export type DocRef = { id: string; number: string };
 type Rec = Record<string, unknown>;
@@ -51,12 +52,6 @@ export async function waitForBillRun(
   }
 }
 
-function listByKey(res: Rec | undefined, wanted: string): Rec[] {
-  if (!res) return [];
-  const key = Object.keys(res).find((k) => k.toLowerCase() === wanted.toLowerCase());
-  return ((key ? res[key] : undefined) as Rec[] | undefined) ?? [];
-}
-
 const toRef = (r: Rec, numberFields: string[]): DocRef => {
   const f = numberFields.find((n) => r[n] !== undefined && r[n] !== null);
   return { id: String(r['id'] ?? r['Id']), number: f ? String(r[f]) : '' };
@@ -78,26 +73,29 @@ export async function listBillRunDocuments(
   const invRows = await apiQuery<Rec>(`SELECT Id, InvoiceNumber FROM Invoice WHERE BillRunId = '${billRunId}'`);
   const invoices = (invRows ?? []).map((r) => toRef(r, ['InvoiceNumber', 'invoiceNumber']));
 
-  // Credit memos: same bounded pagination as debit memos.
+  // Credit AND debit memos use the REST list with `sourceId=` (the ZOQL `DebitMemo WHERE BillRunId`
+  // is rejected by intQA with INVALID_TYPE). Whether the server honours the sourceId filter is
+  // confirmed by the live verification (Task 13); attribution must be correct either way, so each
+  // memo needs a POSITIVE client-side match: its sourceId must equal the bill-run number or id.
+  // Memos without a sourceId are NOT attributed, with a single aggregate warning per memo type.
+  const noSource = { credit: 0, debit: 0 };
+  const fromThisRun = (kind: 'credit' | 'debit') => (m: Rec): boolean => {
+    const sid = m['sourceId'];
+    if (sid === undefined || sid === null || sid === '') { noSource[kind] += 1; return false; }
+    return sid === source || sid === billRunId;
+  };
   let truncated = false;
-  const cm = await fetchPaged(`/v1/credit-memos?sourceId=${encodeURIComponent(source)}&pageSize=40`, 'creditMemos', () => true);
+  const cm = await fetchPaged(`/v1/credit-memos?sourceId=${encodeURIComponent(source)}&pageSize=40`, 'creditMemos', fromThisRun('credit'));
   truncated = cm.truncated;
   const creditMemos = cm.rows.map((r) => toRef(r, ['memoNumber', 'number']));
 
-  // The ZOQL `DebitMemo WHERE BillRunId` is rejected by intQA (INVALID_TYPE), so use the REST list.
-  // The server may ignore sourceId, so require a POSITIVE client-side match: sourceId must equal the
-  // bill-run number or id (memos without a sourceId are NOT attributed, and a single warning is
-  // emitted). Real endpoint behavior (param support, list-key casing) is verified live in Task 13.
-  let noSource = 0;
-  const dm = await fetchPaged(`/v1/debit-memos?sourceId=${encodeURIComponent(source)}&pageSize=40`, 'debitMemos', (m) => {
-    const sid = m['sourceId'];
-    if (sid === undefined || sid === null || sid === '') { noSource += 1; return false; }
-    return sid === source || sid === billRunId;
-  });
+  const dm = await fetchPaged(`/v1/debit-memos?sourceId=${encodeURIComponent(source)}&pageSize=40`, 'debitMemos', fromThisRun('debit'));
   truncated = truncated || dm.truncated;
   const debitMemos = dm.rows.map((m) => toRef(m, ['memoNumber', 'number']));
-  if (noSource > 0) {
-    output.warn(`${noSource} debit memos had no sourceId and were not attributed to this bill run — verify in Zuora`);
+  for (const kind of ['credit', 'debit'] as const) {
+    if (noSource[kind] > 0) {
+      output.warn(`${noSource[kind]} ${kind} memos had no sourceId and were not attributed to this bill run — verify in Zuora`);
+    }
   }
   if (truncated) {
     output.warn(`Bill run ${source}: document lookup was truncated (page/item cap reached); counts may be incomplete.`);
@@ -124,7 +122,7 @@ async function fetchPaged(
     seen.add(url);
     pages += 1;
     const res: Rec = await apiGet<Rec>(url);
-    const page = listByKey(res, listKey);
+    const page = listByKey(res, listKey, url);
     for (const r of page) {
       if (scanned >= max) { truncated = true; break; }
       scanned += 1;
