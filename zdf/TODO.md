@@ -25,18 +25,52 @@ requirement, not a suggestion.
 - One agent's sole job is to verify the changes **starting from the assumption they are
   wrong** and actively trying to break them — not to confirm they work.
 
-**Live intQA testing (read-only):**
+**Live intQA testing:**
 - Verify against the live intQA Zuora sandbox (`rest.test.zuora.com`), which is the active
   environment in `cgeaa zuora auth list` / `~/.zdf/config.json`.
-- **Read-only only**: `pull`, `list`, `auth` (read) subcommands. **Never** run `create`,
-  `push`, or `delete` against intQA.
-- Set `ZDF_OUTPUT_DIR` to a temp directory (e.g. `/tmp/zdf-fix-test`) on every live
+- Reads (`pull`, `list`, `auth`) are always fine. **Writes** (`create`, `push`, `delete`, `post`,
+  `apply`, `unapply`) are allowed against **intQA only**, and **only on records the test run itself
+  created** (e.g. copies of fixtures made for the run) — **never on pre-existing records, and never
+  against StagingUAT or Production**.
+- Clean up what is deletable (Draft memos via `delete`, throwaway accounts). **Posted memos cannot be
+  unposted or deleted** on this tenant, so keep posting to the minimum needed and apply only to
+  documents the run created.
+- Set `ZDF_OUTPUT_DIR` (or `--output-dir`) to a temp directory (e.g. `/tmp/zdf-fix-test`) on every live
   invocation — never write test output into the repo or a shared folder. Clean it up after.
 - Use `--no-dependency` to isolate single-resource tests and avoid large traversals.
 
 **Verification gates (every task):**
 - Ship Vitest tests with every code change (mocks use `vi.hoisted(() => vi.fn())`).
 - `cd zdf && npm run build` succeeds and `cd zdf && npm test` passes before a task is done.
+
+---
+
+## FINT-17214 gap items (zdf-dm-enhancements branch)
+
+Source: `ZDF-GAP-ANALYSIS-FINT-17214.md`. Implemented on branch `zdf-dm-enhancements` (pending merge to `main`).
+
+- [x] **G1** Standalone charge-based debit/credit memo create (`create … --account`, `--auto-pay`, `--post`; Draft by default; tax-field/read-only/duplicate guards; version-aware charge shape)
+- [x] **G2** `post debit-memo|credit-memo`
+- [x] **G3** `apply credit-memo` / `unapply credit-memo` with balance checks (AC-3.1–3.4) — payment unapply (**AC-3.5**) is **deferred**: use the Zuora UI (unapply the payment from the invoice) and then `apply credit-memo`
+- [x] **G4** Global `--zuora-version` / `ZDF_ZUORA_VERSION`
+- [x] **G5** `create bill-run` waits and reports generated documents (`--no-wait`); `list credit-memos|debit-memos`; readable dependency-failure reasons
+- [x] **G6** Pull overwrite guard, global `--output-dir` / `--force`, `create … --map-to`
+- [x] **G7** `create data-query` downloads the result (`--format`), redacts presigned URLs, surfaces `errorMessage`; **decision recorded:** a read-only SELECT needs no production confirmation (`READ_ONLY_INVOCATIONS`), `delete data-query` still confirms
+- [x] **G8** Installer copies `zdf/` and `ndf/` with `cp -R` so `node_modules/.bin` symlinks survive (`scripts/test-install-symlinks.sh`)
+- [x] `Active environment: <name>` printed before every write
+
+**Not yet verified live (to be confirmed against intQA):** the taxation-items endpoint path used for tax-line display; the debit-memo `?sourceId=` bill-run lookup; whether memo GET accepts memo numbers (not just ids); list response key casing (`debitmemos` vs `debitMemos`); the `zuora-version >= 330` charge-shape threshold.
+
+### Deferred follow-ups (minor, from the per-task reviews)
+
+- Data query: multi-statement SQL (`SELECT 1; DROP …`) passes the client guard (server enforces SELECT-only); CSV row count wrong for quoted newlines; a cancelled job does not surface `errorMessage`; non-debug error snippet and the request-body debug log (SQL) are not redacted.
+- `list`: `--status` match is case-sensitive; `toRelative` keeps the base path of `nextPage`.
+- `reasonText`: no length cap on the JSON fallback / `errors[]`; null `code`/`message` entries print "null"; arrays of Errors render `[{}]`.
+- Bill-run documents: ZOQL quote escaping; `timeoutMs: Infinity` guard; a timed-out run loses its still-running context in `listBillRunDocuments`; zero-document partial runs print noisy zero lines; `MAX_DEBIT_PAGES` name is stale (caps credit memos too).
+- Standalone create: dropped-account-field warning; credit-memo body `autoPay` passthrough; non-atomic `-f` rewrite; case-sensitive tax-key and read-only-key matching; `__c` keys skipped at every depth; no depth cap on the recursive tax walk; no decimal-precision check on charge amounts.
+- post/apply/unapply: PUT id not `encodeURIComponent`'d (server-supplied); no warning if the re-read status is still not Posted; the before-state line omits account/currency (cross-account); `--amount` rejects `86.670`; empty target keys; the production prompt precedes flag validation; the "may have been recorded" hint can be a false positive when auth fails before the PUT, and a 408 is treated as a definite refusal.
+- `--map-to` / snapshots: an ambiguous `--map-to` id match silently picks the first; a path-form `--map-to` is not kind-checked; snapshot writes are not atomic; no `~` expansion for `--output-dir`; `--force` is accepted silently on non-pull verbs.
+- **AC-3.5 payment unapply** — not implemented (see G3 above).
 
 ---
 

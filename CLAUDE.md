@@ -97,14 +97,19 @@ NetSuite support has **two layers** on the `feature/netsuite-integration` branch
 
 ## Shipping state
 
-ZDF and NDF are integrated on the `rollout` branch (ZDF's roll-out feedback fixes have since merged to
-`main`). NDF's CI/CD now runs on the FinSys repo's `cicd/netsuite` branch:
+ZDF and NDF changes have merged to `main` (PR #19, #20); the `rollout` branch is retained only for NDF
+CI/CD testing. NDF's CI/CD now runs on the FinSys repo's `cicd/netsuite` branch:
 `.github/workflows/netsuite-deploy-ndf.yml` deploys a feature's scripts **and** objects via
 `cgeaa netsuite deploy` on push to `qa`/`staging`/`cicd/netsuite*`, with a per-branch Jest gate,
 **scoped test execution** (NDF exports `NDF_CHANGED_SCRIPTS` → the SuiteCloud hook runs
 `jest --findRelatedTests`, plus a custom extractor for AMD `define` deps), and production hard-refused;
 a companion `netsuite-jest.yml` runs the full suite on every PR. The production/`main` cutover is
 deliberately pending approval — see `ndf/CLAUDE.md` "NDF in CI/CD" and `ndf/TODO.md` "CI/CD Roadmap".
+
+ZDF's debit/credit-memo capabilities (FINT-17214) are on the `zdf-dm-enhancements` branch, **pending merge**
+to `main`: standalone charge-based `create debit-memo|credit-memo --account`, `post`, `apply`/`unapply
+credit-memo`, `list credit-memos|debit-memos`, global `--zuora-version` / `--output-dir` / `--force`, the
+bill-run document report, and data-query result download. See `zdf/CLAUDE.md` and `zdf/README-ZDF.md`.
 
 ## Salesforce bash conventions
 

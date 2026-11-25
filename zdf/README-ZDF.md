@@ -31,6 +31,7 @@ ZDF is a **developer CLI for interacting with Zuora tenants**, not an environmen
   - [invoice](#invoice)
   - [credit-memo](#credit-memo)
   - [debit-memo](#debit-memo)
+  - [Memo workflow](#memo-workflow-create--review-tax--post--apply)
   - [bill-run](#bill-run)
   - [workflow](#workflow)
   - [billing-template](#billing-template)
@@ -91,8 +92,8 @@ supported (reason in the [Resource Reference](#resource-reference)).
 | order | 2 · test data | ✓ | ✓ | ✓ | ✓ | ✓ |
 | order-line-item | 2 · test data | ✓ | ✓ | — | — | — |
 | invoice | 2 · test data | ✓ | ✓ | ✓ | ✓ | — |
-| credit-memo | 2 · test data | ✓ | ✓ | ✓ | ✓ | — |
-| debit-memo | 2 · test data | ✓ | ✓ | ✓ | ✓ | — |
+| credit-memo | 2 · test data | ✓ | ✓ | ✓⁶ | ✓ | ✓ |
+| debit-memo | 2 · test data | ✓ | ✓ | ✓⁶ | ✓ | ✓ |
 | bill-run | 2 · test data | ✓ | re-fetch¹ | ✓ ⚠² | — | — |
 | product | 3 · automation | ✓ | ✓ | ✓ | ✓ | — |
 | product-rate-plan | 3 · automation | ✓ | ✓ | ✓ | ✓ | — |
@@ -102,10 +103,12 @@ supported (reason in the [Resource Reference](#resource-reference)).
 ¹ Bill runs have no PUT endpoint; `push bill-run` re-fetches the record (identical to `pull`).
 ² `create bill-run` executes **real billing** in the target tenant (generates invoices/memos).
 ³ `pull data-query` fetches a submitted job's **status**, not editable config.
-⁴ `create data-query` submits a job from a local `.sql` file.
+⁴ `create data-query` submits a job from a local `.sql` file and downloads the result.
 ⁵ `delete data-query` cancels/deletes a job.
+⁶ Two create paths: invoice-scoped (`--invoice`) or standalone charge-based (`--account`). Memos also
+  have the action verbs `post`, `apply credit-memo`, `unapply credit-memo` (below).
 
-**Not universal:** only `billing-template` and `order` support `list`. `subscription` and
+**Not universal:** `list` is supported by `billing-template`, `order`, `product`, `workflow`, `credit-memo` and `debit-memo` (memos: `list credit-memos|debit-memos --account <key>`). `subscription` and
 `order-line-item` have no `create`/`delete` (managed via the Orders API / their parent order).
 `data-query` has no `push`. **`bill-run` has no `delete`** — Zuora only deletes Pending/Canceled
 bill runs, and an API-created run reaches Completed almost immediately, so a delete would always
@@ -186,12 +189,19 @@ An environment is "production" if it was added with a Production env type, or (i
 `ZDF_IS_PRODUCTION=true`. The policy is enforced on the resource being written; **reads
 (`pull`/`list`) are always allowed and never prompt.**
 
-| On a PRODUCTION tenant | `pull` / `list` | `create` / `push` / `delete` |
+| On a PRODUCTION tenant | `pull` / `list` | `create` / `push` / `delete` / `post` / `apply` / `unapply` |
 |---|---|---|
 | **config** — `workflow`, `billing-template` | allowed | allowed, after confirmation |
 | **catalog** — `product`, `product-rate-plan`, `product-rate-plan-charge` | allowed | allowed, after confirmation (this is the "create products in prod" use case) |
 | **financial** — `account`, `contact`, `subscription`, `order`, `order-line-item`, `invoice`, `credit-memo`, `debit-memo`, `bill-run` | allowed | **blocked** unless `--allow-prod-financial` (then: after confirmation) |
-| **utility** — `data-query` | allowed | allowed, after confirmation |
+| **utility** — `data-query` | allowed | `create data-query` (a read-only SELECT) needs **no** confirmation; `delete data-query` is allowed after confirmation |
+
+`post debit-memo|credit-memo`, `apply credit-memo` and `unapply credit-memo` are writes on the
+financial `credit-memo`/`debit-memo` resources: **in production they are refused without
+`--allow-prod-financial`**, and then confirmed. Posting is irreversible on this tenant.
+
+Before every write ZDF prints `Active environment: <name>` so you can see which tenant you are about to
+change. (It is not printed for reads or for `create data-query`.)
 
 On **non-production** environments, all writes proceed with no prompt.
 
@@ -250,7 +260,10 @@ For CI / non-interactive use, skip `auth add` entirely and set `ZDF_CLIENT_ID` /
 | `--max-items <n>` | Override the sub-item / list pagination cap (default 5000) for this invocation |
 | `--no-caps` (alias `--unbounded`) | Disable all three caps above for this run; warns that the run may take a long time and could enumerate entire tables |
 | `-y`, `--yes` | Assume "yes" for the production write confirmation (for non-interactive / CI use). Env: `ZDF_ASSUME_YES=true` |
-| `--allow-prod-financial` | Permit `create`/`push`/`delete` of **financial** resources against a PRODUCTION environment (blocked by default). Env: `ZDF_ALLOW_PROD_FINANCIAL=true` |
+| `--zuora-version <v>` | Send a `zuora-version` header (e.g. `330.0`) on **every** request. Env: `ZDF_ZUORA_VERSION` (the flag wins). With neither, no header is sent and the tenant's default API version applies. Standalone memo create normalises its charge lines to the shape of the selected version |
+| `--output-dir <path>` | Read/write local files under `<path>` for this run (overrides `ZDF_OUTPUT_DIR`) — e.g. keep a second tenant's pulls apart from another tenant's snapshots |
+| `--force` | Let `pull` overwrite a local file that holds **another environment's** data (refused by default — see [Cross-tenant snapshots](#cross-tenant-snapshots---output-dir---force---map-to)) |
+| `--allow-prod-financial` | Permit `create`/`push`/`delete`/`post`/`apply`/`unapply` of **financial** resources against a PRODUCTION environment (blocked by default). Env: `ZDF_ALLOW_PROD_FINANCIAL=true` |
 
 The `--no-dependency` flag is essential for large accounts with hundreds of child records (orders, subscriptions, invoices) where a full traversal would be impractical.
 
@@ -312,6 +325,22 @@ cgeaa zuora create <resource> <name>
 cgeaa zuora create <resource> <name> --file /path/to/file.json
 ```
 
+Memo-specific create flags and the extra memo verbs are described under [credit-memo](#credit-memo) /
+[debit-memo](#debit-memo) and [Memo workflow](#memo-workflow-create--review-tax--post--apply).
+
+### post / apply / unapply (memos)
+
+```
+cgeaa zuora post debit-memo <idOrNumber>
+cgeaa zuora post credit-memo <idOrNumber>
+cgeaa zuora apply credit-memo <creditMemo> --invoice <invoice> [--amount <n>]
+cgeaa zuora apply credit-memo <creditMemo> --debit-memo <debitMemo> [--amount <n>]
+cgeaa zuora unapply credit-memo <creditMemo> --invoice <invoice> --amount <n>
+cgeaa zuora unapply credit-memo <creditMemo> --debit-memo <debitMemo> --amount <n>
+```
+
+Details and refusal rules: [Memo workflow](#memo-workflow-create--review-tax--post--apply).
+
 ### delete
 
 Delete a resource in Zuora. Dependent local files are cleaned up.
@@ -329,7 +358,14 @@ cgeaa zuora list orders
 cgeaa zuora list products                      # Id / SKU / Name / EffectiveStartDate — catalog discovery
 cgeaa zuora list billing-templates
 cgeaa zuora list workflows [--name <substr>]   # --name: case-insensitive substring filter on the workflow name
+cgeaa zuora list credit-memos --account <acct> [--date yyyy-mm-dd] [--source-id <billRun>] [--status <s>]
+cgeaa zuora list debit-memos  --account <acct> [--date yyyy-mm-dd] [--source-id <billRun>] [--status <s>]
 ```
+
+`list credit-memos|debit-memos` (read-only; writes no local files) prints a tab-separated table (number, status, amount, taxAmount,
+unapplied/balance) — the way to find what a bill run or a create produced. `--account` is required (an
+account number or id). `--date` filters on the memo date; `--source-id` (a bill-run number or id) and
+`--status` (case-sensitive) are applied client-side. Output is capped by `--max-items`.
 
 `list products` and `list workflows` are the discovery path when you don't know a record's current
 internal id (e.g. after a sandbox refresh re-mints ids): list to find the id, then `pull` it.
@@ -527,13 +563,16 @@ Subscriptions support **pull and push only**. There is no `create subscription` 
 |-----------|----------|-------|
 | pull | `GET /v1/credit-memos/{id}` + `GET /v1/credit-memos/{id}/items` | Line items embedded inline |
 | push | `PUT /v1/credit-memos/{id}` | |
-| create | `POST /v1/credit-memos/invoice/{invoiceKey}` | Invoice-scoped; requires `--invoice <invoiceId>`. **Live-verified.** |
+| create | `POST /v1/credit-memos/invoice/{invoiceKey}` (`--invoice`) **or** `POST /v1/credit-memos` with `charges[]` (`--account`) | Exactly one of `--invoice` / `--account`. Invoice-scoped is **live-verified**; the standalone path is described under [Memo workflow](#memo-workflow-create--review-tax--post--apply). |
+| post | `PUT /v1/credit-memos/{id}/post` | `post credit-memo <idOrNumber>` — Draft only; irreversible |
+| apply / unapply | `PUT /v1/credit-memos/{id}/apply` / `/unapply` | `apply|unapply credit-memo` |
+| list | `GET /v1/credit-memos?accountId=…` | `list credit-memos --account …` |
 | delete | GET status → (Draft) `PUT /v1/credit-memos/{id}/cancel` → `DELETE /v1/credit-memos/{id}` | Draft memos are cancelled first, then deleted; Cancelled memos delete directly; Posted rejected (see note) |
 
 **Limitations:**
 - Credit memo line items (`creditMemoItems`) are embedded for reference but stripped from the push body.
 - `creditMemoDate` and `autoApplyUponPosting` are **not updatable** on Posted memos (live-verified: Zuora rejects them). These fields are excluded from the push allowlist.
-- **`create credit-memo`** requires `--invoice <invoiceId>` pointing at a **Posted** source invoice (a Draft source is rejected: "Invoice is not posted"). The CLI posts the local file **verbatim** to `POST /v1/credit-memos/invoice/{invoiceKey}`; the bare `POST /v1/credit-memos` is unreliable on this tenant. The file must be `{ "items": [ { "invoiceItemId": "<id>", "amount": <n>, "skuName": "<label>" } ] }` — **each item requires `invoiceItemId`, `amount`, and a non-blank `skuName`** (Zuora rejects a blank SKU: "SKU name is blank"). Get `invoiceItemId` from `GET /v1/invoices/{id}/items` (or a pulled invoice). Omitting `--invoice` fails fast before any network call. **Live-verified end-to-end** (create → pull → Draft memo with items).
+- **`create credit-memo --invoice <invoiceId>`** (invoice-scoped) needs a **Posted** source invoice (a Draft source is rejected: "Invoice is not posted"). The CLI posts the local file **verbatim** to `POST /v1/credit-memos/invoice/{invoiceKey}`; the memo is created on the invoice's owner. The file must be `{ "items": [ { "invoiceItemId": "<id>", "amount": <n>, "skuName": "<label>" } ] }` — **each item requires `invoiceItemId`, `amount`, and a non-blank `skuName`** (Zuora rejects a blank SKU: "SKU name is blank"). Get `invoiceItemId` from `GET /v1/invoices/{id}/items` (or a pulled invoice). Passing neither `--invoice` nor `--account` (or both) fails fast before any network call. **Live-verified end-to-end** (create → pull → Draft memo with items). To put a memo on a *different* account than the invoice's owner use `--account` (standalone).
 - `push credit-memo` re-pulls the parent account.
 - **`delete credit-memo`** is status-aware. Zuora only deletes a **Cancelled** credit memo, and only a **Draft** memo can be cancelled. The command GETs the memo first: a **Draft** memo is cancelled (`PUT /v1/credit-memos/{id}/cancel`) then deleted; an already-**Cancelled** memo is deleted directly; a **Posted** memo is rejected up front (it can't be cancelled, so it isn't deletable this way — reverse it through the normal accounting flow). A Draft memo isn't applied to its invoice yet (application happens on posting), so no unapply step is needed. Note the status spelling is Zuora's single-L `Canceled`. **Live-verified end-to-end on intQA (2026-08-21):** account → Posted invoice → Draft credit memo → `delete` (cancel → delete) → confirmed gone.
 
@@ -545,15 +584,141 @@ Subscriptions support **pull and push only**. There is no `create subscription` 
 |-----------|----------|-------|
 | pull | `GET /v1/debit-memos/{id}` + `GET /v1/debit-memos/{id}/items` | Line items embedded inline |
 | push | `PUT /v1/debit-memos/{id}` | |
-| create | `POST /v1/debit-memos/invoice/{invoiceKey}` | Invoice-scoped; requires `--invoice <invoiceId>`. **Live-verified.** |
+| create | `POST /v1/debit-memos/invoice/{invoiceKey}` (`--invoice`) **or** `POST /v1/debit-memos` with `charges[]` (`--account`) | Exactly one of `--invoice` / `--account`. Invoice-scoped is **live-verified**; the standalone path is described under [Memo workflow](#memo-workflow-create--review-tax--post--apply). |
+| post | `PUT /v1/debit-memos/{id}/post` | `post debit-memo <idOrNumber>` — Draft only; irreversible |
+| list | `GET /v1/debit-memos?accountId=…` | `list debit-memos --account …` |
 | delete | GET status → (Draft) `PUT /v1/debit-memos/{id}/cancel` → `DELETE /v1/debit-memos/{id}` | Draft memos are cancelled first, then deleted; Cancelled memos delete directly; Posted rejected (see note) |
 
 **Limitations:**
 - Debit memo line items (`debitMemoItems`) are embedded for reference but stripped from the push body.
 - `debitMemoDate` and `dueDate` are **not updatable** on Posted memos (live-verified: Zuora rejects them). These fields are excluded from the push allowlist.
-- **`create debit-memo`** requires `--invoice <invoiceId>` pointing at a **Posted** source invoice. Same body contract as credit-memo: `{ "items": [ { "invoiceItemId": "<id>", "amount": <n>, "skuName": "<label>" } ] }` — **each item requires `invoiceItemId`, `amount`, and a non-blank `skuName`**. Posted verbatim to `POST /v1/debit-memos/invoice/{invoiceKey}`; the bare `POST /v1/debit-memos` is unreliable on this tenant. Omitting `--invoice` fails fast. **Live-verified end-to-end** (create → pull → Draft memo with items).
+- **`create debit-memo --invoice <invoiceId>`** (invoice-scoped): same contract as credit-memo — a **Posted** source invoice and `{ "items": [ { "invoiceItemId", "amount", "skuName" } ] }` posted verbatim to `POST /v1/debit-memos/invoice/{invoiceKey}`. Use `--account` for a standalone charge-based debit memo. **Live-verified end-to-end** (create → pull → Draft memo with items).
 - `push debit-memo` re-pulls the parent account.
 - **`delete debit-memo`** is status-aware, identical to credit-memo: GET first, cancel a **Draft** memo (`PUT /v1/debit-memos/{id}/cancel`) then delete, delete an already-**Canceled** memo directly, reject a **Posted** memo. **Live-verified end-to-end on intQA (2026-08-21)** alongside the credit-memo cycle.
+
+---
+
+### Memo workflow (create → review tax → post → apply)
+
+#### Standalone charge-based create (`--account`)
+
+```
+cgeaa zuora create debit-memo  <name> --account <accountNumber|accountId> [-f body.json] [--auto-pay] [--post] [--map-to <snapshot>]
+cgeaa zuora create credit-memo <name> --account <accountNumber|accountId> [-f body.json] [--post] [--map-to <snapshot>]
+```
+
+Creates a memo on the account you name (not the invoice owner) from `charges[]` (`reasonCode` and `comment` are accepted by Zuora per the gap analysis). Body example:
+
+```json
+{
+  "reasonCode": "Correction",
+  "comment": "FINT-17214 replica",
+  "charges": [ { "productRatePlanChargeId": "<32-hex id>", "amount": 86.67 } ]
+}
+```
+
+Rules, all checked **before** any request:
+- `charges[]` is required; each line needs a charge id and a positive `amount`. Either
+  `productRatePlanChargeId` + `amount` or `chargeId` + `memoItemAmount` is accepted (not mixed); ZDF sends
+  the shape the active API version wants — the first iff `--zuora-version` is **>= 330**, otherwise the
+  second. *Tenant facts from the FINT-17214 gap analysis (observed on the Production API): the default
+  version rejects `productRatePlanChargeId`/`amount` and `330.0` rejects `chargeId`/`memoItemAmount`
+  (`53920021 Invalid parameter(s)`). Not yet verified live (to be confirmed against intQA): the >= 330
+  threshold.*
+- `taxItems` and `taxAutoCalculation` are **rejected anywhere in the body** — the tax engine always
+  calculates the tax on charge-based memos and Zuora refuses both fields.
+- Read-only fields (`id`, `number`, `memoNumber`, `status`, `invoiceId`, `totalAmount`, `taxAmount`,
+  `balance`, `createdDate`, `updatedDate`) and invoice-scoped item arrays (`items`, `invoiceItems`,
+  `debitMemoItems`, `creditMemoItems`) are rejected — a pulled memo file cannot be re-posted as-is.
+- **Draft by default.** `--post` creates it Posted; a body `autoPost:true` without `--post` is refused.
+  `--auto-pay` (debit memos only) sets `autoPay:true`; the default is `false` because a debit memo would
+  otherwise inherit the account's `autoPay` and could trigger a card charge. A body `autoPay:true`
+  without `--auto-pay` is refused. After the create ZDF warns if the tenant's `autoPay` differs from what
+  was requested.
+- **Duplicate runs are refused.** If the body file already records `_zdf.<activeEnv>.id` the memo was
+  created in this tenant already; remove that entry deliberately to create another. After a successful
+  create the new `{id, key}` is written to `_zdf.<activeEnv>` in the file.
+- `--account` may be an account number or a 32-hex id; a different account in the body is an error.
+- ZDF then prints status, total, tax total and the **tax lines** (name, jurisdiction, rate, amount, tax
+  date), plus the commands to post or discard a Draft. *Not yet verified live (to be confirmed against
+  intQA): the taxation-items endpoint path used for the tax lines; if it fails the create still stands
+  and ZDF warns `Could not fetch tax lines`.*
+
+#### Post
+
+```
+cgeaa zuora post debit-memo DM00001234
+```
+
+Takes an id or a memo number *(not yet verified live — to be confirmed against intQA — that memo GET
+accepts a number as well as an id)*. Only a `Draft` memo can be posted; anything else is refused with
+"already <status>; nothing changed". **Posted memos cannot be unposted or deleted on this tenant**
+(`BILLING_DOCUMENT_UNPOST_DISABLED`), so review the tax first.
+
+#### Apply / unapply a credit memo
+
+```
+cgeaa zuora apply   credit-memo CM00005678 --invoice INV00001234 --amount 86.67
+cgeaa zuora apply   credit-memo CM00005678 --debit-memo DM00001234
+cgeaa zuora unapply credit-memo CM00005678 --debit-memo DM00001234 --amount 10.00
+```
+
+- Exactly one of `--invoice` / `--debit-memo`. ZDF reads both documents first and prints
+  `Credit memo N: unapplied X | Invoice M: open balance Y`.
+- Both documents must be **Posted**. A missing/non-numeric balance is refused rather than guessed.
+- With `--amount`, that exact amount is applied or the command **refuses** (it never silently caps) when
+  it is more than the credit memo's unapplied amount or the target's open balance; the message names
+  both numbers. Without `--amount` it applies the lesser of the two and says so; if that is 0 it
+  refuses ("Nothing to apply"). Amounts are plain decimals > 0 with at most 2 decimals.
+- *Tenant fact (FINT-17214): an invoice that is already paid has almost no open balance (INVCG01597313:
+  0.52 open of 2,599.48), so a larger credit memo cannot be fully applied until part of the payment is
+  reversed.*
+- `unapply` requires `--amount`.
+- If the request fails in a way that does not prove Zuora rejected it (network error, timeout, 5xx), the
+  error adds "may have been recorded … re-check before retrying" with the figures from before the call —
+  check the documents' balances rather than re-running blindly. A 4xx or `success:false` is a definite
+  refusal.
+- **Payment unapply is not implemented** (deferred). Interim manual workaround: in the Zuora UI open the
+  payment (Billing > Payments), unapply it from the invoice, then run `apply credit-memo` here.
+
+#### Worked example (FINT-17214 style): replicate a debit memo on a child account, then offset it
+
+```bash
+# 0. Work in a sandbox tenant (never a production one for experiments)
+cgeaa zuora auth use intQA
+
+# 1. Create a Draft standalone debit memo on the child account (autoPay stays false)
+cgeaa zuora --zuora-version 330.0 create debit-memo child-dm --account A00012345 \
+  --map-to <prod-debit-memo-snapshot.json>
+#    prints status Draft, total, tax total and the tax lines; the file now has _zdf.intQA = {id, key}
+
+# 2. Inspect the tax. If it is wrong, discard the Draft instead:
+#    cgeaa zuora delete debit-memo <id>
+# 3. Post it (irreversible)
+cgeaa zuora post debit-memo DM00005277
+
+# 4. Offset it with an existing Posted credit memo
+cgeaa zuora apply credit-memo CM00055306 --debit-memo DM00005277 --amount 86.67
+```
+
+Without `--zuora-version 330.0` the charge lines are sent in the default-version shape automatically, so
+the same body file works with either.
+
+### Cross-tenant snapshots (--output-dir, --force, --map-to)
+
+Natural keys (invoice/memo/account numbers) can be identical in two tenants, and `pull` names files by
+natural key — so pulling from StagingUAT could overwrite your Production snapshot. ZDF now **refuses a
+`pull` that would overwrite a local file holding another environment's data** (the file has a `_zdf` map
+and its own id is the id recorded for a different environment). The error tells you to use `--output-dir
+<path>` (pull into a separate folder) or `--force` (overwrite anyway, with a warning; `_zdf` entries are
+kept). Same-environment re-pulls and files without a `_zdf` map are never blocked. `--output-dir` is used
+as given (no `~` expansion).
+
+`create debit-memo|credit-memo … --map-to <snapshot>` writes `_zdf.<activeEnv> = {id, key}` of the **new**
+memo onto the snapshot you name (a file path, or a memo number/id under the output directory), keeping
+other environments' entries — linking, say, a Production snapshot to its intQA replica without hand
+editing. It is resolved and validated before any request; a snapshot that already maps the active
+environment is refused.
 
 ---
 
@@ -563,11 +728,12 @@ Subscriptions support **pull and push only**. There is no `create subscription` 
 |-----------|----------|-------|
 | pull | `GET /v1/bill-runs/{id}` | Also pulls all invoices, credit-memos, debit-memos produced by the run |
 | push | — | No PUT endpoint exists; `push bill-run` re-fetches (same as pull) |
-| create | `POST /v1/bill-runs` | **WARNING: executes real billing** — see below |
+| create | `POST /v1/bill-runs` | **WARNING: executes real billing** — see below. Waits for the run and reports the documents it generated (`--no-wait` to skip) |
 | delete | — | **Not supported / removed** — see below |
 
 **Limitations:**
 - **`create bill-run` executes real billing in the target tenant.** It is not a dry run: it generates real invoices and/or credit memos for the accounts/subscriptions in scope. The CLI prints a prominent warning before submitting the create. **Live-verified on intQA**: create, pull, and push-as-refetch all PASS.
+- **`create bill-run` waits and reports what it generated.** After the create it polls the run to a terminal status (default timeout 10 minutes), then prints the invoices, credit memos and debit memos produced (numbers listed). `--no-wait` returns right after the create. If the run ends in `Error` the command fails with the run's error text; if it is still running when waiting stops, the output is marked `(partial)` with a hint to re-check with `list credit-memos --account … --source-id <billRunNumber>`; a completed run that generated nothing prints `generated no documents (target date …)` (e.g. a target date with nothing billable). Use `list credit-memos|debit-memos` to look documents up later. *Not yet verified live (to be confirmed against intQA): the debit-memo `?sourceId=` bill-run lookup used to attribute debit memos (ZDF also requires a positive client-side `sourceId` match).*
 - **Bill runs cannot be updated** via the Zuora API. `push bill-run` re-fetches the latest data rather than writing anything.
 - **There is no `delete bill-run` command.** Zuora only deletes bill runs in **Pending** or **Canceled** status, but a bill run created via the API runs to **Completed** almost immediately, so a delete would always be rejected. The command was removed rather than left as a guaranteed-failure stub.
 
@@ -655,15 +821,21 @@ so there is no `push`.
 | Operation | Endpoint | Notes |
 |-----------|----------|-------|
 | pull | `GET /query/jobs/{id}` | Fetches a submitted job's **status** by job ID |
-| create | `POST /query/jobs` | Submits a job from a local `.sql` file and polls it to completion |
+| create | `POST /query/jobs` | Submits a job from a local `.sql` file, polls it to completion and downloads the result (`--format JSON` (default) or `CSV`) |
 | delete | `DELETE /query/jobs/{id}` | Cancels / deletes a job |
 | push | — | Not supported — a data query is a job, not a mutable resource |
 | list | — | Not supported |
 
 **Limitations:**
-- `create data-query` reads a `.sql` file (the ZOQL export query), submits it, and polls until
-  the job finishes. It does not itself download the result set — retrieve exported files via the
-  URL Zuora returns in the completed job.
+- `create data-query <name> [-f <file.sql>] [--format JSON|CSV]` reads a `.sql` file, submits it, polls until
+  the job finishes, **downloads the result** and writes it to `data-queries/<jobId>.jsonl` (JSON lines) or
+  `.csv`, printing the row count. Only SELECT statements are accepted (rejected client-side before any
+  request). A failed job prints the server's `errorMessage`.
+- **Presigned URL is redacted.** The job JSON written to disk (and `--debug` output) has the presigned
+  `dataFile` URL replaced by `<redacted>` — it carries temporary AWS credentials. The result file itself
+  can still contain tenant data; the CLI warns when its folder is not git-ignored. Do not commit it.
+- Because it only runs a SELECT, `create data-query` needs **no production confirmation**;
+  `delete data-query` still asks.
 - `data-query` is **standalone**: it participates in no dependency traversal.
 
 ---
