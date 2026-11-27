@@ -34,6 +34,9 @@ describe('waitForBillRun', () => {
     mockGet.mockRejectedValue(new Error('503'));
     await expect(waitForBillRun('brid-7', { intervalMs: 1, retryDelayMs: 1 })).rejects.toThrow(/brid-7.*created/s);
     expect(mockGet).toHaveBeenCalledTimes(4);
+    // final-review fix wave: the lost-contact error (deliberately exit 1) must forbid a re-run
+    mockGet.mockClear();
+    await expect(waitForBillRun('brid-7', { intervalMs: 1, retryDelayMs: 1 })).rejects.toThrow('Do NOT re-run `create bill-run`.');
   });
   it('on timeout returns last record and warns', async () => {
     mockGet.mockResolvedValue({ status: 'Pending' });

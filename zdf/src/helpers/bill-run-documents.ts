@@ -37,7 +37,8 @@ export async function waitForBillRun(
         const num = last['billRunNumber'] ? ` (${String(last['billRunNumber'])})` : '';
         throw new Error(
           `Lost contact with bill run ${billRunId}${num} after ${failures} consecutive poll failures: ${reasonText(err)}. ` +
-          'The bill run was created and is still running or has completed in Zuora; check its status there.'
+          'The bill run was created and is still running or has completed in Zuora; check its status there. ' +
+          'Do NOT re-run `create bill-run`.'
         );
       }
       await sleep(retryDelayMs);

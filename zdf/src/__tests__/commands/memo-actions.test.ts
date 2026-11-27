@@ -384,7 +384,7 @@ describe('unapply credit-memo', () => {
 // carry a re-check hint; definite refusals (4xx, success:false) do not.
 // ---------------------------------------------------------------------------
 
-const HINT = /may have been recorded by Zuora even though no response was received/;
+const HINT = /may have been recorded by Zuora even though no definitive response was received/;
 const networkErr = () => Object.assign(new Error('timeout of 30000ms exceeded'), { code: 'ECONNABORTED' });
 const http5xx = { statusCode: 503, message: 'Service Unavailable', errors: [] };
 const http4xx = { statusCode: 400, message: 'Invalid amount for application', errors: [{ code: '53100020', message: 'Invalid amount for application' }] };
@@ -450,7 +450,7 @@ describe.each([
 
 describe('post: PUT failure classification', () => {
   beforeEach(() => { mockGet.mockResolvedValue(draft); });
-  const POST_HINT = 'The post request may have been recorded by Zuora even though no response was received. Re-check debit-memo DM-1 status before retrying (a Posted memo cannot be unposted).';
+  const POST_HINT = 'The post request may have been recorded by Zuora even though no definitive response was received. Re-check debit-memo DM-1 status before retrying (a Posted memo cannot be unposted).';
 
   it('network error with no response -> post hint, original reason kept, exit 1', async () => {
     mockPut.mockRejectedValue(networkErr());

@@ -24,6 +24,7 @@ import { stripEnvMap, activeEnvName, getEnvEntry, setEnvEntry, carryForwardEnvMa
 import { crossTenantKeyValue } from './upsert.js';
 import { reasonText } from './reason-text.js';
 import { applyMapTo, PreparedMapTo } from './memo-map-to.js';
+import { runNonIdempotent } from './non-idempotent.js';
 
 export type MemoKind = 'debit-memo' | 'credit-memo';
 type Rec = Record<string, unknown>;
@@ -344,6 +345,12 @@ function recordMapping(kind: MemoKind, name: string, file: string | undefined, r
   }
 }
 
+/** Today's date (local time) as yyyy-mm-dd — the default memo date of a memo created now. */
+function localToday(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 /** The full `create <kind> <name> --account <key>` flow. */
 export async function createStandaloneMemo(
   kind: MemoKind,
@@ -377,7 +384,15 @@ export async function createStandaloneMemo(
     output.warn('autoPay: true — once posted, the account\'s default payment method may be charged automatically.');
   }
 
-  const res = await apiPost<ZuoraWriteResponse & Rec>(endpoint(kind), body);
+  // NON-IDEMPOTENT: on a 5xx / 408 / gateway timeout / transport error the memo may exist even
+  // though no `_zdf` gets recorded (so the duplicate guard cannot fire on a re-run) — say so.
+  const listCmd = kind === 'debit-memo' ? 'debit-memos' : 'credit-memos';
+  const res = await runNonIdempotent(
+    () => apiPost<ZuoraWriteResponse & Rec>(endpoint(kind), body),
+    `The memo may have been created even though no definitive response was received. Before retrying, check ` +
+    `\`list ${listCmd} --account ${opts.account} --date ${localToday()}\` — re-running \`create\` can create a ` +
+    `duplicate (a Posted memo cannot be removed).`
+  );
   assertSuccess(res, `${kind} create`);
   const id = res['id'];
   if (typeof id !== 'string' || !id) {

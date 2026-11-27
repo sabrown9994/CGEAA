@@ -7,6 +7,7 @@ import { runCommand } from '../helpers/command-runner.js';
 import { assertSuccess, ZuoraWriteResponse } from '../helpers/zuora-response.js';
 import { waitForBillRun, isTerminalStatus, listBillRunDocuments, type DocRef } from '../helpers/bill-run-documents.js';
 import { reasonText } from '../helpers/reason-text.js';
+import { runNonIdempotent } from '../helpers/non-idempotent.js';
 import { resolveAndSync, getLastPulledPath } from '../helpers/dependency-graph.js';
 
 const RESOURCE = 'bill-run';
@@ -66,15 +67,35 @@ export function register(program: Command): void {
           'Creating a bill run EXECUTES BILLING in the target tenant: it generates real invoices ' +
           'and/or credit memos for the accounts/subscriptions in scope. This is not a dry run.'
         );
-        const res = await apiPost<ZuoraWriteResponse & { id: string; billRunNumber?: string }>(ENDPOINT, body);
+        // NON-IDEMPOTENT (it bills): a 5xx / 408 / gateway timeout / transport error may follow a
+        // committed run, so the failure carries a "do NOT re-run" hint (4xx refusals do not).
+        const res = await runNonIdempotent(
+          () => apiPost<ZuoraWriteResponse & { id?: unknown; billRunNumber?: string }>(ENDPOINT, body),
+          'The bill run may have executed even though no definitive response was received — do NOT re-run ' +
+          '`create bill-run`; check bill runs in Zuora first.'
+        );
         assertSuccess(res, 'bill-run create');
-        if (!opts.file) renameResourceFile(RESOURCE, name, res.id);
-        output.success(`Bill run created. Zuora ID: ${res.id}`);
+        if (typeof res.id !== 'string' || !res.id) {
+          throw new Error(
+            'Zuora reported success for the bill-run create but returned no id. The bill run may have executed — ' +
+            'do NOT re-run `create bill-run`; check bill runs in Zuora first.'
+          );
+        }
+        const billRunId = res.id;
+        // Print the id BEFORE any local file work: billing has run, and an FS error must not hide it.
+        output.success(`Bill run created. Zuora ID: ${billRunId}`);
+        if (!opts.file) {
+          try {
+            renameResourceFile(RESOURCE, name, billRunId);
+          } catch (e) {
+            output.warn(`Bill run ${billRunId} was created, but renaming the local ${RESOURCE} file "${name}" failed: ${reasonText(e)}.`);
+          }
+        }
         if (opts.wait === false) return;
 
-        const run = await waitForBillRun(res.id);
+        const run = await waitForBillRun(billRunId);
         const status = String(run['status'] ?? '');
-        const number = String(run['billRunNumber'] ?? res.billRunNumber ?? res.id);
+        const number = String(run['billRunNumber'] ?? res.billRunNumber ?? billRunId);
         // Case-insensitive, like isTerminalStatus — an `ERROR` variant must fail, not count as settled.
         if (status.toLowerCase() === 'error') {
           const text = (run['errorMessage'] ?? run['message'] ?? run['errorCode']) as unknown;
@@ -85,10 +106,10 @@ export function register(program: Command): void {
         const debitHint = debitMemoHint(run);
         let docs: Awaited<ReturnType<typeof listBillRunDocuments>>;
         try {
-          docs = await listBillRunDocuments(res.id, number === res.id ? undefined : number);
+          docs = await listBillRunDocuments(billRunId, number === billRunId ? undefined : number);
         } catch (e) {
           output.warn(
-            `Bill run ${number} (id ${res.id}) WAS created and executed; could not list the documents it generated ` +
+            `Bill run ${number} (id ${billRunId}) WAS created and executed; could not list the documents it generated ` +
             `(${reasonText(e)}). Do NOT re-run \`create bill-run\`. Find them with ` +
             `\`list credit-memos --account <account> --source-id ${number}\`, the bill run's invoices in Zuora, ` +
             `and (debit memos cannot be attributed to a bill run on this tenant) \`${debitHint}\`.`

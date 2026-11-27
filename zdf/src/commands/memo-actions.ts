@@ -5,6 +5,7 @@ import { runCommand } from '../helpers/command-runner.js';
 import { assertSuccess, assertReadSuccess, ZuoraWriteResponse } from '../helpers/zuora-response.js';
 import { getOrCreate } from '../helpers/upsert-command.js';
 import { reasonText } from '../helpers/reason-text.js';
+import { runNonIdempotent } from '../helpers/non-idempotent.js';
 import type { MemoKind } from '../helpers/memo-standalone.js';
 import {
   fmtMoney, parseAmount, planApplication, planUnapplication,
@@ -32,22 +33,12 @@ export async function resolveMemo(kind: MemoKind, key: string): Promise<Rec> {
 }
 
 /**
- * PUT for a NON-IDEMPOTENT write (post / apply / unapply). A definite refusal — a 4xx response
- * other than 408 (client.ts throws `{ statusCode, message, errors }`) or a 200 `success:false`
- * (left to the caller's `assertSuccess`) — is rethrown/returned untouched. Anything else thrown (a
- * transport error with no response, a timeout incl. HTTP 408, or an HTTP 5xx) means Zuora may have committed the write,
- * so the error is rethrown with the original reason plus `hint`, telling the user what to
- * re-check before re-running (a blind re-run could double-apply or hit an already-Posted memo).
+ * PUT for a NON-IDEMPOTENT write (post / apply / unapply) — see `runNonIdempotent` for the
+ * classification (4xx other than 408 = definite refusal, rethrown untouched; anything else gets the
+ * original reason plus `hint`).
  */
 export async function putNonIdempotent(path: string, body: unknown, hint: string): Promise<ZuoraWriteResponse> {
-  try {
-    return await apiPut<ZuoraWriteResponse>(path, body);
-  } catch (e) {
-    const status = (e as { statusCode?: unknown } | null)?.statusCode;
-    // 408 is the exception: a proxy/gateway can send it after the backend already committed.
-    if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408) throw e;
-    throw new Error(`${reasonText(e)}\n${hint}`);
-  }
+  return runNonIdempotent(() => apiPut<ZuoraWriteResponse>(path, body), hint);
 }
 
 function describeMemo(kind: MemoKind, memo: Rec, fields: string[]): string {
@@ -69,7 +60,7 @@ async function postMemo(kind: MemoKind, key: string): Promise<void> {
   const res = await putNonIdempotent(
     `/v1/${kind}s/${id}/post`,
     {},
-    `The post request may have been recorded by Zuora even though no response was received. ` +
+    `The post request may have been recorded by Zuora even though no definitive response was received. ` +
     `Re-check ${kind} ${num} status before retrying (a Posted memo cannot be unposted).`,
   );
   assertSuccess(res, `${kind} post`);
@@ -173,7 +164,7 @@ async function applyOrUnapply(verb: 'apply' | 'unapply', cmKey: string, opts: Ap
   const res = await putNonIdempotent(
     `/v1/credit-memos/${cm.id}/${verb}`,
     body,
-    `The ${verb} request may have been recorded by Zuora even though no response was received. ` +
+    `The ${verb} request may have been recorded by Zuora even though no definitive response was received. ` +
     `Before retrying, re-check credit memo ${cm.state.number} unapplied amount and ${tLabel} ` +
     `${target.state.number} open balance (before this request: unapplied ` +
     `${fmtMoney(cm.state.unappliedAmount)}, open balance ${fmtMoney(target.state.balance)}; ` +
