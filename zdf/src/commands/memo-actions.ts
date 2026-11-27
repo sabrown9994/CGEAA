@@ -15,6 +15,11 @@ type Rec = Record<string, unknown>;
 
 const KINDS: MemoKind[] = ['debit-memo', 'credit-memo'];
 const numberField = (kind: MemoKind): string => (kind === 'debit-memo' ? 'debitMemoNumber' : 'creditMemoNumber');
+/** The memo's display number. Live GETs carry it as `number` (task 13 F6); older shapes are fallbacks. */
+const memoNumber = (kind: MemoKind, memo: Rec, fallback: string): string => {
+  const n = [memo['number'], memo[numberField(kind)], memo['memoNumber']].find((v) => typeof v === 'string' && v !== '');
+  return (n as string | undefined) ?? fallback;
+};
 
 /** GET a memo by id OR memo number. Throws "<kind> <key> not found" when the body carries no id. */
 export async function resolveMemo(kind: MemoKind, key: string): Promise<Rec> {
@@ -46,14 +51,15 @@ export async function putNonIdempotent(path: string, body: unknown, hint: string
 }
 
 function describeMemo(kind: MemoKind, memo: Rec, fields: string[]): string {
-  const num = String(memo[numberField(kind)] ?? memo['id']);
-  return `${kind} ${num}: ` + fields.map(f => `${f}=${String(memo[f])}`).join(', ');
+  const num = memoNumber(kind, memo, String(memo['id']));
+  const show = (v: unknown): string => (v === undefined || v === null ? 'n/a' : String(v));
+  return `${kind} ${num}: ` + fields.map(f => `${f}=${show(memo[f])}`).join(', ');
 }
 
 async function postMemo(kind: MemoKind, key: string): Promise<void> {
   const memo = await resolveMemo(kind, key);
   const id = memo['id'] as string;
-  const num = String(memo[numberField(kind)] ?? key);
+  const num = memoNumber(kind, memo, key);
   const status = String(memo['status']);
   if (status !== 'Draft') {
     throw new Error(`${kind} ${num} is already ${status}; nothing changed`);
@@ -70,8 +76,8 @@ async function postMemo(kind: MemoKind, key: string): Promise<void> {
 
   try {
     const after = await resolveMemo(kind, id);
-    const fields = ['status', 'amount', 'taxAmount', 'balance'];
-    if (kind === 'credit-memo') fields.push('unappliedAmount');
+    // Live shapes (task 13 F6): credit memos carry `unappliedAmount` and no `balance`; debit memos `balance`.
+    const fields = ['status', 'amount', 'taxAmount', kind === 'credit-memo' ? 'unappliedAmount' : 'balance'];
     output.success(`Posted — ${describeMemo(kind, after, fields)}`);
   } catch (e) {
     output.warn(`memo was posted; could not re-read it: ${reasonText(e)}`);

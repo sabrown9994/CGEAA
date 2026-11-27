@@ -108,6 +108,45 @@ describe('post credit-memo', () => {
   });
 });
 
+describe('post output — live intQA shapes (task 13 F6)', () => {
+  // Trimmed live GET /v1/{kind}s/{key} records: the number field is `number`; credit memos carry
+  // `unappliedAmount` and NO `balance`; debit memos carry `balance`.
+  const CM_DRAFT = { success: true, id: '8a8aa1c3a212aa7e01a2149f48562c71', number: 'CMCG00055561', status: 'Draft', amount: 86.67, taxAmount: 0, unappliedAmount: 86.67, source: 'AdhocFromPrpc', sourceId: null };
+  const DM_DRAFT = { success: true, id: '8a8aa198a212aa7501a2149cddf3782b', number: 'DMCG00005274', status: 'Draft', amount: 86.67, taxAmount: 0, balance: 86.67, autoPay: false };
+
+  it('post credit-memo <id>: names the memo by number, prints unappliedAmount, never "balance=undefined"', async () => {
+    mockGet.mockResolvedValueOnce(CM_DRAFT).mockResolvedValueOnce({ ...CM_DRAFT, status: 'Posted' });
+    mockPut.mockResolvedValue({ success: true });
+    expect(await run(['post', 'credit-memo', CM_DRAFT.id])).toBe(0);
+    expect(mockInfo).toHaveBeenCalledWith('About to post — credit-memo CMCG00055561: status=Draft, amount=86.67, taxAmount=0');
+    expect(mockSuccess).toHaveBeenCalledWith('Posted — credit-memo CMCG00055561: status=Posted, amount=86.67, taxAmount=0, unappliedAmount=86.67');
+    expect(allOut()).not.toContain('undefined');
+    expect(allOut()).not.toContain('balance=');
+  });
+
+  it('post debit-memo <number>: prints balance, named by number', async () => {
+    mockGet.mockResolvedValueOnce(DM_DRAFT).mockResolvedValueOnce({ ...DM_DRAFT, status: 'Posted' });
+    mockPut.mockResolvedValue({ success: true });
+    expect(await run(['post', 'debit-memo', 'DMCG00005274'])).toBe(0);
+    expect(mockSuccess).toHaveBeenCalledWith('Posted — debit-memo DMCG00005274: status=Posted, amount=86.67, taxAmount=0, balance=86.67');
+  });
+
+  it('already Posted, given the id: the refusal names the memo number', async () => {
+    mockGet.mockResolvedValue({ ...CM_DRAFT, status: 'Posted' });
+    expect(await run(['post', 'credit-memo', CM_DRAFT.id])).toBe(1);
+    expect(errOut()).toContain('credit-memo CMCG00055561 is already Posted; nothing changed');
+  });
+
+  it('a missing field prints n/a, never the literal undefined', async () => {
+    const { taxAmount: _t, ...noTax } = DM_DRAFT;
+    mockGet.mockResolvedValueOnce(noTax).mockResolvedValueOnce({ ...noTax, status: 'Posted', balance: undefined });
+    mockPut.mockResolvedValue({ success: true });
+    expect(await run(['post', 'debit-memo', 'DMCG00005274'])).toBe(0);
+    expect(mockSuccess).toHaveBeenCalledWith('Posted — debit-memo DMCG00005274: status=Posted, amount=86.67, taxAmount=n/a, balance=n/a');
+    expect(allOut()).not.toContain('undefined');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // apply / unapply credit-memo (AC-3)
 // ---------------------------------------------------------------------------
