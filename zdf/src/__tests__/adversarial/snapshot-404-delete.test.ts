@@ -24,7 +24,7 @@ const mockOutput = vi.hoisted(() => ({ success: vi.fn(), info: vi.fn(), error: v
 vi.mock('../../helpers/output.js', () => ({ output: mockOutput }));
 
 import { buildProgram } from '../../program.js';
-import { writeResourceFile } from '../../helpers/file-io.js';
+import { writeResourceFile, writeResourceFileAs } from '../../helpers/file-io.js';
 import { resetInvokedCommand } from '../../helpers/command-policy.js';
 
 type Spy = { mockRestore: () => void };
@@ -94,5 +94,33 @@ describe('fix wave D1: the kept file is reported, and the ordinary 404 cleanup s
     const p = writeResourceFile('debit-memo', 'stg-own', { id: 'stg-own', number: 'DM-OWN', _zdf: { StagingUAT: { id: 'stg-own', key: 'DM-OWN' } } });
     await run('pull', 'debit-memo', 'stg-own', '--no-dependency');
     expect(existsSync(p)).toBe(false);
+  });
+});
+
+describe('final-review fix wave 2a: 404 by NATURAL KEY, and the kept-file wording', () => {
+  const HEX = '8a3681c984ae21d60184bf7c78b1326f';
+  const warns = () => mockOutput.warn.mock.calls.map((c) => String(c[0])).join('\n');
+
+  it('pull credit-memo <number> that 404s deletes the active env\'s own CM-1.json, with no "kept" warning', async () => {
+    const p = writeResourceFile('credit-memo', HEX, { id: HEX, number: 'CM-1', _zdf: { StagingUAT: { id: HEX, key: 'CM-1' } } });
+    await run('pull', 'credit-memo', 'CM-1', '--no-dependency');
+    expect(existsSync(p)).toBe(false);
+    expect(warns()).not.toMatch(/kept/);
+  });
+
+  it('a foreign-linked file is still kept, worded "linked to Production"', async () => {
+    const p = writeResourceFile('credit-memo', 'prod-cm-7', { id: 'prod-cm-7', number: 'CM-7', _zdf: { Production: { id: 'prod-cm-7', key: 'CM-7' } } });
+    await run('pull', 'credit-memo', 'CM-7', '--no-dependency');
+    expect(existsSync(p)).toBe(true);
+    expect(warns()).toMatch(/kept .*CM-7\.json \(file kept because it is linked to Production\)\./);
+    expect(warns()).not.toMatch(/another environment/);
+  });
+
+  it('a kept file with NO other-env link gets the neutral "could not confirm it belongs to StagingUAT" wording', async () => {
+    const p = writeResourceFileAs('credit-memo', 'CM-9', { id: 'other-id', number: 'CM-OTHER' });
+    await run('pull', 'credit-memo', 'CM-9', '--no-dependency');
+    expect(existsSync(p)).toBe(true);
+    expect(warns()).toMatch(/kept .*CM-9\.json \(could not confirm it belongs to StagingUAT\)\./);
+    expect(warns()).not.toMatch(/linked to/);
   });
 });

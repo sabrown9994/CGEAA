@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, unlinkSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { RESOURCE_SUBFOLDERS, OUTPUT_DIR } from '../constants.js';
-import { fileNameFor, hasNaturalKey, recordId } from './resource-registry.js';
+import { fileNameFor, hasNaturalKey, recordId, NATURAL_KEY, sanitizeForFilename } from './resource-registry.js';
 import { getOutputDirOverride } from './snapshot-options.js';
 
 // `--output-dir` (global option) — set per invocation by runCommand. See snapshot-options.ts.
@@ -221,21 +221,33 @@ function otherEnvLinks(rec: Record<string, unknown>, activeEnv: string | undefin
 }
 
 /**
- * Whether a local file holds the ACTIVE env's copy of record `id`, so a 404 for `id` in the active
- * env means "this file's record is gone": its own id must be `id`, AND either `_zdf[activeEnv].id`
- * is `id` or it carries no `_zdf` link to any OTHER env. A file matched ONLY via another env's
- * `_zdf[X].id` — or whose content is another env's record (e.g. a Production snapshot) — does not.
- * Unparseable / non-object files keep the legacy behavior (deletable).
+ * Whether a local file holds the ACTIVE env's copy of the record requested as `id` (an internal id
+ * OR a natural key such as a memo number), so a 404 for `id` in the active env means "this file's
+ * record is gone". Both must hold:
+ *   - the file IDENTIFIES `id`: its own record id is `id`, its natural key (or natural-key
+ *     filename) is `id`, or `_zdf[activeEnv].key` is `id`; and
+ *   - its CONTENT is the active env's record: `_zdf[activeEnv].id` is the file's own record id, or
+ *     it carries no `_zdf` link to any OTHER env (an ordinary single-env file).
+ * A file matched ONLY via another env's `_zdf[X].id`, or holding another env's record (e.g. a
+ * Production snapshot, even one `--map-to`-linked to an active-env replica with the same number),
+ * is not. Unparseable / non-object files keep the legacy behavior (deletable).
  */
-function ownedByActiveEnv(parsed: unknown, id: string, activeEnv: string | undefined): boolean {
+function ownedByActiveEnv(resourceType: string, parsed: unknown, id: string, activeEnv: string | undefined): boolean {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
   const rec = parsed as Record<string, unknown>;
-  if (recordId(rec) !== id) return false;
+  const ownId = recordId(rec);
   const envMap = rec['_zdf'];
+  let active: Record<string, unknown> | undefined;
   if (activeEnv !== undefined && envMap && typeof envMap === 'object' && !Array.isArray(envMap)) {
-    const active = (envMap as Record<string, unknown>)[activeEnv];
-    if (active && typeof active === 'object' && (active as Record<string, unknown>)['id'] === id) return true;
+    const entry = (envMap as Record<string, unknown>)[activeEnv];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) active = entry as Record<string, unknown>;
   }
+  const naturalKey = NATURAL_KEY[resourceType]?.(rec);
+  const identifies = ownId === id
+    || (naturalKey !== undefined && (naturalKey === id || sanitizeForFilename(naturalKey) === id))
+    || (active !== undefined && active['key'] === id);
+  if (!identifies) return false;
+  if (active !== undefined && ownId !== undefined && active['id'] === ownId) return true;
   return otherEnvLinks(rec, activeEnv).length === 0;
 }
 
@@ -264,7 +276,7 @@ export function deleteResourceFileForActiveEnv(
   const kept: Array<{ path: string; linkedTo: string[] }> = [];
   const consider = (p: string): boolean => {
     const parsed = readJsonOrUndefined(p);
-    if (ownedByActiveEnv(parsed, id, activeEnv)) {
+    if (ownedByActiveEnv(resourceType, parsed, id, activeEnv)) {
       unlinkSync(p);
       return true;
     }

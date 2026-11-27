@@ -279,9 +279,14 @@ async function fetchAndWrite(resource: string, id: string, parent?: Parent): Pro
       let active: string | undefined;
       try { active = activeEnvName(); } catch { active = undefined; }
       const { kept } = deleteResourceFileForActiveEnv(resource, id, active);
+      const where = active ?? 'the active environment';
       for (const k of kept) {
-        const linked = k.linkedTo.length ? k.linkedTo.join(', ') : 'another environment';
-        output.warn(`${resource} ${id} was not found (404) in ${active ?? 'the active environment'}; kept ${k.path} (file kept because it is linked to ${linked}).`);
+        output.warn(
+          `${resource} ${id} was not found (404) in ${where}; kept ${k.path} ` +
+          (k.linkedTo.length
+            ? `(file kept because it is linked to ${k.linkedTo.join(', ')}).`
+            : `(could not confirm it belongs to ${where}).`)
+        );
       }
       return null;
     }

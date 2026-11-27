@@ -6,7 +6,7 @@ import os from 'os';
 const testOutputDir = join(os.tmpdir(), `zdf-fileio-test-${Date.now()}`);
 process.env.ZDF_OUTPUT_DIR = testOutputDir;
 
-import { readResourceFile, writeResourceFile, renameResourceFile, resolveFilePath, deleteResourceFile, readResourceFileByIdOrName, setOutputDirOverride, getOutputDir, resolveResourceFilePathByIdOrName, deleteResourceFileForActiveEnv } from '../../helpers/file-io.js';
+import { readResourceFile, writeResourceFile, renameResourceFile, resolveFilePath, deleteResourceFile, readResourceFileByIdOrName, setOutputDirOverride, getOutputDir, resolveResourceFilePathByIdOrName, deleteResourceFileForActiveEnv, writeResourceFileAs } from '../../helpers/file-io.js';
 import { OUTPUT_DIR } from '../../constants.js';
 
 afterEach(() => {
@@ -208,5 +208,31 @@ describe('deleteResourceFileForActiveEnv (404 cleanup scoped to the active env â
     expect(deleteResourceFileForActiveEnv('product', 'prod-x', 'intQA').deleted).toBeNull();
     expect(existsSync(p)).toBe(true);
     expect(deleteResourceFileForActiveEnv('product', 'nope', 'intQA')).toEqual({ deleted: null, kept: [] });
+  });
+});
+
+describe('deleteResourceFileForActiveEnv by NATURAL KEY (final-review fix wave 2a)', () => {
+  const HEX = '8a3681c984ae21d60184bf7c78b1326f';
+
+  it('a 404 by memo NUMBER deletes the active env\'s own CM-1.json (_zdf[active] links it)', () => {
+    const p = writeResourceFile('credit-memo', HEX, { id: HEX, number: 'CM-1', _zdf: { intQA: { id: HEX, key: 'CM-1' } } });
+    expect(deleteResourceFileForActiveEnv('credit-memo', 'CM-1', 'intQA')).toEqual({ deleted: p, kept: [] });
+    expect(existsSync(p)).toBe(false);
+  });
+
+  it('a 404 by memo NUMBER deletes an ordinary single-env (no _zdf) file too', () => {
+    const p = writeResourceFile('credit-memo', HEX, { id: HEX, number: 'CM-2' });
+    expect(deleteResourceFileForActiveEnv('credit-memo', 'CM-2', 'intQA').deleted).toBe(p);
+  });
+
+  it('KEEPS a foreign snapshot with the same number even when it is --map-to-linked to an active replica of that number', () => {
+    const p = writeResourceFile('debit-memo', 'prod-1', { id: 'prod-1', number: 'X-1', _zdf: { Production: { id: 'prod-1', key: 'X-1' }, StagingUAT: { id: 'stg-9', key: 'X-1' } } });
+    expect(deleteResourceFileForActiveEnv('debit-memo', 'X-1', 'StagingUAT')).toEqual({ deleted: null, kept: [{ path: p, linkedTo: ['Production'] }] });
+    expect(existsSync(p)).toBe(true);
+  });
+
+  it('KEEPS a file named by the requested key whose content does not identify it (no links â†’ empty linkedTo)', () => {
+    const p = writeResourceFileAs('credit-memo', 'CM-9', { id: 'other-id', number: 'CM-OTHER' });
+    expect(deleteResourceFileForActiveEnv('credit-memo', 'CM-9', 'intQA')).toEqual({ deleted: null, kept: [{ path: p, linkedTo: [] }] });
   });
 });
