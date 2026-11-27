@@ -1,4 +1,5 @@
 import { reasonText } from './reason-text.js';
+import { listByKey } from './list-shape.js';
 import { apiGet, apiQuery } from '../api/client.js';
 import { writeResourceFile, deleteResourceFileForActiveEnv, readResourceFileIfExists, resolveFilePath } from './file-io.js';
 import { output } from './output.js';
@@ -541,7 +542,7 @@ async function rulesBillRun(id: string, action: Action, record: ResourceRecord, 
 
   // Each child-lookup below is independently wrapped (via traverseCategory): intQA has been
   // observed to reject some of these ZOQL/GET calls with HTTP 400 (e.g. INVALID_TYPE on
-  // Invoice/DebitMemo ZOQL), which would otherwise throw out of rulesBillRun and abort the
+  // Invoice ZOQL), which would otherwise throw out of rulesBillRun and abort the
   // entire pull for any account that has bill-runs. Instead the whole category is recorded as
   // a dependency failure and traversal continues; the top-level pull emits a consolidated
   // "dependent objects of bill-run <id> were not pulled: …" warning.
@@ -549,11 +550,17 @@ async function rulesBillRun(id: string, action: Action, record: ResourceRecord, 
     () => apiQuery<{ Id: string }>(`SELECT Id FROM Invoice WHERE BillRunId = '${id}'`),
     (inv) => resolveAndSync('invoice', inv.Id, action, visited, self).then(() => undefined));
 
+  // Credit memos store the bill-run NUMBER in `sourceId`, and the live list key is lowercase
+  // `creditmemos` (read case-insensitively; a `success:false` envelope throws → recorded failure).
   await traverseCategory(self, 'credit-memos',
-    () => apiGet<{ creditMemos?: Array<{ id: string }> }>(`/v1/credit-memos?sourceId=${(record['billRunNumber'] as string) ?? id}`).then((r) => r.creditMemos ?? []),
+    () => {
+      const path = `/v1/credit-memos?sourceId=${encodeURIComponent((record['billRunNumber'] as string) ?? id)}`;
+      return apiGet<Record<string, unknown>>(path).then((r) => listByKey(r, 'creditmemos', path) as Array<{ id: string }>);
+    },
     (cm) => resolveAndSync('credit-memo', cm.id, action, visited, self).then(() => undefined));
 
-  await traverseCategory(self, 'debit-memos',
-    () => apiQuery<{ Id: string }>(`SELECT Id FROM DebitMemo WHERE BillRunId = '${id}'`),
-    (dm) => resolveAndSync('debit-memo', dm.Id, action, visited, self).then(() => undefined));
+  // No debit-memo traversal: debit memos carry no bill-run link on this tenant (no sourceId; the
+  // list rejects `?sourceId=` with 50000020) and `SELECT Id FROM DebitMemo WHERE BillRunId` fails
+  // with INVALID_TYPE on every run — verified live on intQA (task 13). The old lookup only produced
+  // a spurious "debit-memos were not pulled" warning on every `pull bill-run`.
 }
