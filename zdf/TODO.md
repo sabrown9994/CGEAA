@@ -122,8 +122,7 @@ Production call was made in either run.**
 - **`unapply` over-amount is not pre-checked client-side** (F11); Zuora refuses it cleanly (53750030).
 - Deferred minors (from per-task reviews and fix waves):
   - Data query: CSV row count wrong for quoted newlines; a cancelled job does not surface `errorMessage`;
-    non-debug client error snippet and the request-body debug log (SQL) not redacted; `redact.ts`
-    `X-Amz-` pattern can backtrack on huge keys; JSON-form `access_token` not scrubbed; `ensureToken`
+    `redact.ts` `X-Amz-` pattern can backtrack on huge keys; JSON-form `access_token` not scrubbed; `ensureToken`
     failures can leave raw AxiosErrors; Bearer scrubber over-redacts.
   - `list`: `toRelative` keeps the base path of `nextPage`; `--source-id` not trimmed/case-normalised and a blank
     credit-memo `--source-id` is silently ignored; `listByKey` `reasonsText` does `String()` on an object message.
@@ -140,6 +139,11 @@ Production call was made in either run.**
   - `--map-to` / snapshots: an ambiguous id match silently picks the first; a path-form `--map-to` is not
     kind-checked; snapshot writes are not atomic; no `~` expansion for `--output-dir`; `--force` is accepted
     silently on non-pull verbs.
+  - Pulling a `--map-to`-linked replica (its `_zdf[active].id` equals the incoming id) intentionally
+    overwrites the other env's snapshot content when the replica lands in the SAME-named file (its natural
+    key equals the snapshot's): `guardForeignSnapshot` (`src/helpers/dependency-graph.ts`) deliberately skips
+    when `_zdf[active].id` is the incoming record. It is recoverable: `mergeExistingEnvMap` keeps the other
+    env's `_zdf` entry (its id), so that snapshot can be re-pulled from its env.
   - Installer test not wired to CI; the symlink test only checks the first `cp` line.
 
 
