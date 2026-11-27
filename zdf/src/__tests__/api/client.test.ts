@@ -466,7 +466,7 @@ describe('error redaction (fix wave D2/D3)', () => {
 
 describe('--debug logs and error messages are scrubbed (fix wave round 1, D2)', () => {
   const SECRET = 'abc123SECRET';
-  let spy: ReturnType<typeof vi.spyOn>;
+  let spy: { mock: { calls: unknown[][] }; mockRestore: () => void };
   beforeEach(() => { spy = vi.spyOn(console, 'error').mockImplementation(() => {}); setDebug(true); });
   afterEach(() => { setDebug(false); spy.mockRestore(); });
   const dbg = () => spy.mock.calls.map((c) => c.map(String).join(' ')).join('\n');
