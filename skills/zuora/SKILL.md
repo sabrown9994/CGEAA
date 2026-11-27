@@ -119,7 +119,7 @@ Rules to respect (the CLI enforces them; explain them to the user):
 - The body needs `charges[]` (`productRatePlanChargeId` + `amount`; the older `chargeId` +
   `memoItemAmount` is also accepted). ZDF sends the shape the API version wants — new shape iff
   `--zuora-version` is `330.0`+, the old one when no version is set, and any other version is sent as
-  written with a warning (unverified; live-verified only for unset and 330.0). Pulled memo files (with `id`, `status`, `items`, …) are
+  written with a warning (unverified for most versions; live-verified: unset → old shape, 330.0 → new shape, and 257.0 accepts the new shape written as-is). Pulled memo files (with `id`, `status`, `items`, …) are
   rejected as a body; build a clean `charges[]` file.
 - `--auto-pay` is explicit and debit-memo only (default off, so an offsetting memo cannot trigger a
   card charge). A body `autoPost:true`/`autoPay:true` is refused without the matching flag.
@@ -131,13 +131,15 @@ Rules to respect (the CLI enforces them; explain them to the user):
   the request "may have been recorded" — re-check balances/status before retrying.
 - **Payment unapply is not implemented** (deferred): do it in the Zuora UI (unapply the payment from
   the invoice), then `apply credit-memo`.
-- *Live-verified on intQA 2026-11-25:* tax lines come from `…/items/{itemId}/taxation-items`; memo and
+- *Tenant facts, live-verified on intQA 2026-11-25 (code behaviour re-verified 2026-11-27):* tax lines come from `…/items/{itemId}/taxation-items`; memo and
   invoice GETs accept the **number**, but `GET /v1/bill-runs/{number}` does not (use the id); list keys
   are lowercase; credit memos link to a bill run by its **number** in `sourceId`; debit memos have no
   bill-run link (so `list debit-memos --source-id` is refused; use `--account` + `--date`).
 - `list … --status` is case-insensitive. `delete account` on intQA is asynchronous and cascade-deletes
-  that account's Posted invoices/memos (the "Posted memos can't be deleted" rule is for the memo/invoice
-  `delete` verbs); production stays gated.
+  that account's Posted invoices/memos (observed on intQA, not documented Zuora behavior; the "Posted memos
+  can't be deleted" rule is for the memo/invoice `delete` verbs); production stays gated.
+- Observed once on intQA (2026-11-27): posting a bill-run credit memo also posted a separate Draft invoice
+  from an earlier run on the account (server-side, undocumented) — verify before relying on it.
 - Invoice-scoped `create … --invoice -f` writes no `_zdf` into the file (use the standalone path with
   `--map-to`). Known limitations: see `zdf/TODO.md`.
 

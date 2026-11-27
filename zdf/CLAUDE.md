@@ -73,6 +73,10 @@ The delete response returns lowercase `{ success, id }` — handled via `assertS
 
 ### Product create — Commerce API (not the legacy catalog endpoint)
 
+> Note: the `cgeaa zuora template product` scaffold is currently rejected by the Commerce API on intQA
+> (F5, pre-existing; see `TODO.md` "Known limitations / follow-ups"). The body documented below is what
+> works.
+
 The legacy `POST /v1/catalog/products` is **disabled (405)** on the intQA tenant. `create product`
 instead uses the modern **Commerce API** `POST /commerce/products`, which creates the product, its
 plan, and its charge in a single call:
@@ -182,14 +186,17 @@ writes **no `_zdf` entry into the `-f` file** (live-verified on intQA 2026-11-25
   rewrites each line to the shape the active API version expects (`chargeShapeFor` in
   `memo-standalone.ts`): **no version set** → `chargeId`+`memoItemAmount`; **`330.0`** (any version
   >= 330) → `productRatePlanChargeId`+`amount`; **any other version is unverified → lines are sent as
-  written, with a warning** (validation still runs). *Live-verified on intQA 2026-11-25 (task 13 Q5):*
-  default, 224.4, 258–310 accept the old shape; 256.0 rejects `memoItemAmount`, 257.0 and 329.0 reject
-  `chargeId`+`memoItemAmount` (`53920021 Invalid parameter(s)`); 330.0 accepts the new shape. The
-  behaviour is **non-monotonic** (so a `>= 330` threshold was wrong for 256.0–329.x), and numbers like
-  258–310 are probably not real versions and fall back to the tenant default. Not testable through the
-  CLI (it always normalises): whether the new shape is accepted below 330 or the old shape rejected at
-  330. Earlier gap-analysis observation (Production API, G1): each shape is rejected by the other's
-  version.
+  written, with a warning** (validation still runs). *Tenant matrix, live-verified on intQA 2026-11-25
+  (pre-fix run, raw API behaviour):* default, 224.4, 258–310 accept the old shape; 256.0 rejects
+  `memoItemAmount`, 257.0 and 329.0 reject `chargeId`+`memoItemAmount` (`53920021 Invalid parameter(s)`);
+  330.0 accepts the new shape. The behaviour is **non-monotonic** (so a `>= 330` threshold was wrong for
+  256.0–329.x), and numbers like 258–310 are probably not real versions and fall back to the tenant
+  default. *Normalization behaviour re-verified live on intQA 2026-11-27 (24/24 checks):* unset + new-shape
+  file → sent `chargeId`+`memoItemAmount`, accepted; `330.0` + old-shape file → sent
+  `productRatePlanChargeId`+`amount`, accepted; `257.0` → lines sent as written with exactly one warning,
+  the new shape **accepted** and the old shape rejected (`53920021`). So as-written mode works below 330
+  when the user writes the new shape. Not re-probed: 256.0 / 329.0 in as-written mode. Earlier
+  gap-analysis observation (Production API, G1): each shape is rejected by the other's version.
 - `taxItems` / `taxAutoCalculation` are **rejected at any depth** (even `false`/`[]`) — the tax engine
   (Avalara) always calculates tax on charge-based memos; Zuora rejects both fields on this path.
 - Invoice-scoped item arrays (`items`, `invoiceItems`, `debitMemoItems`, `creditMemoItems`) and
@@ -209,7 +216,7 @@ writes **no `_zdf` entry into the `-f` file** (live-verified on intQA 2026-11-25
   `-f` is used).
 - After the create ZDF prints status / total / tax total and the **tax lines** (name, jurisdiction, rate,
   amount, tax date) fetched per memo item, then — for a Draft — the next-step hint (`post …` or
-  `delete …`). *Live-verified on intQA 2026-11-25:* the tax-line endpoint is
+  `delete …`; tax-line printing re-verified live 2026-11-27). *Tenant facts, live-verified on intQA 2026-11-25:* the tax-line endpoint is
   `GET /v1/{credit|debit}-memos/{id}/items/{itemId}/taxation-items` with the lines under `data`
   (`fetchTaxLines`); `/v1/{kind}-memo-items/{itemId}/taxation-items` does not exist. The same lines are
   also embedded in `GET /v1/{kind}s/{id}/items` as `creditTaxItems` (credit memos) / `taxItems` (debit
@@ -221,8 +228,15 @@ deleted on this tenant** (`BILLING_DOCUMENT_UNPOST_DISABLED` — FINT-17214 gap 
 create is the exception, and ZDF warns that tax can no longer be inspected. This holds for the
 memo/invoice `delete` verbs only: `delete account` on intQA is **asynchronous** (the account shows
 `Canceled` for ~10 s, then disappears) and **cascade-deleted the account's Posted invoices and Posted
-credit/debit memos (and their applications)** — live-verified on intQA 2026-11-25 (task 13 F9). `account`
+credit/debit memos (and their applications)** — observed on intQA 2026-11-25 and re-observed 2026-11-27
+(task 13 F9); not documented Zuora behavior. `account`
 is a financial resource, so this stays gated on production (`--allow-prod-financial` + confirmation).
+
+*Tenant behavior observed once on intQA 2026-11-27 — verify before relying on it:* posting a
+bill-run-generated credit memo was followed one second later by a separate Draft invoice (from an earlier
+bill run on the same account) becoming Posted. ZDF sent nothing to the invoice; the cause is server-side
+and undocumented. The invoice (and its order) then could no longer be deleted, so clean up via the account
+cascade. Root cause (core Zuora vs an intQA workflow) was not determined.
 
 **List and bill-run document discovery.** `list credit-memos|debit-memos --account <key>` (account number
 or id; required) `[--date yyyy-mm-dd] [--source-id <billRunNumberOrId>] [--status <s>]` prints a
@@ -231,21 +245,25 @@ tab-separated table (`number status amount taxAmount unapplied|balance`). `--dat
 filtered client-side and is **case-insensitive**. `--source-id` takes the bill-run **number** (credit
 memos only): a 32-hex id is resolved to the number via `GET /v1/bill-runs/{id}`, the number is sent as
 `?sourceId=` and also matched client-side. `list debit-memos --source-id` is **refused** before any
-request — debit memos carry no bill-run link on this tenant. Pagination follows `nextPage`, stops at
+request — debit memos carry no bill-run link on this tenant. *Behaviour re-verified live on intQA
+2026-11-27 (24/24 checks):* `--source-id` by number and by 32-hex id (one `GET /v1/bill-runs/{id}`),
+lowercase/uppercase `--status`, wrong-run / bogus-number → 0 rows, unknown bill-run id → clear error, and
+the debit-memo refusal with zero requests. Pagination follows `nextPage`, stops at
 `--max-items` with a warning. `create bill-run` polls the run to a terminal status (default timeout 10
 min, poll 3 s) and prints the **invoices and credit memos** it generated (`--no-wait` skips both); debit
 memos are not attributable, so it prints a `debit memos: not attributable …` line with a
 `list debit-memos --account … --date …` hint. An `Error` status fails the command with the run's error
 text, a timeout prints a partial-result warning, and a completed run with no invoices/credit memos warns
-("generated no invoices or credit memos … target date …").
+("generated no invoices or credit memos … target date …"). The report, the debit line (and its runnable
+hint) and the zero-document warning were re-verified live on intQA 2026-11-27.
 
-*Live-verified on intQA 2026-11-25 (task 13 Q2–Q4):* list response keys are lowercase
+*Tenant facts, live-verified on intQA 2026-11-25 (task 13 Q2–Q4):* list response keys are lowercase
 (`creditmemos` / `debitmemos`; ZDF reads them case-insensitively); a credit memo from a bill run stores
 the bill-run **number** in `sourceId` (`source: "BillRun"`), and `GET /v1/credit-memos?sourceId=` works
 only with that number (the 32-hex id returns 0); debit memos have **no `sourceId` field** and
 `GET /v1/debit-memos?sourceId=` returns HTTP 200 `success:false` 50000020 "Cannot resolve parameter";
 the ZOQL `DebitMemo` table does not exist (`INVALID_TYPE`), so `pull bill-run` traverses invoices and
-credit memos only. `sourceType=` is rejected as a list parameter. Data Query: the table is `billingrun`
+credit memos only (traversal re-verified live 2026-11-27: the credit memo is pulled, no dependency warning). `sourceType=` is rejected as a list parameter. Data Query: the table is `billingrun`
 (number column `billingrunnumber`), `debitmemo` has no bill-run column. `GET /v1/bill-runs/{number}` does
 **not** accept the number (use the id). HTTP-200 `success:false` list responses throw (`listByKey`).
 
@@ -253,7 +271,10 @@ credit memos only. `sourceType=` is rejected as a list parameter. Data Query: th
 - `post debit-memo|credit-memo <idOrNumber>` → `PUT /v1/{kind}s/{id}/post`. Refuses a memo that is not
   `Draft` ("is already X; nothing changed"). Re-reads and prints
   `Posted — <kind> <number>: status, amount, taxAmount` plus `balance` (debit memo) or `unappliedAmount`
-  (credit memos have no `balance`). *Live-verified on intQA 2026-11-25:* `GET /v1/credit-memos/{key}`,
+  (credit memos have no `balance`); the output for both kinds was re-verified live on intQA 2026-11-27.
+  The "already Posted; nothing changed" refusal was live-verified 2026-11-25 (pre-fix code); its
+  number-in-message form was not re-run live (the re-verification was blocked from re-posting) —
+  unit-tested only. *Tenant facts, live-verified on intQA 2026-11-25:* `GET /v1/credit-memos/{key}`,
   `/v1/debit-memos/{key}` and `/v1/invoices/{key}` accept the **number** as well as the id (an unknown
   number → HTTP 200 `success:false` 50000040); `resolveMemo` and apply/unapply rely on it. Bill runs do
   not (`GET /v1/bill-runs/{number}` → 50000040; use the id).
@@ -288,7 +309,7 @@ delete) → both confirmed gone, throwaway account cascade-deleted. Branches als
 
 **Known limitations / follow-ups** (template-product scaffold rejected by the Commerce API, scary
 "Failed to re-fetch…" after a successful delete, PascalCase error keys, payment unapply, the
-`deleteStaleSourceFile` risk, deferred minors, and the 2026-11-25 live-verification record): see
+`deleteStaleSourceFile` risk, deferred minors, and the 2026-11-25 / 2026-11-27 live-verification record): see
 `zdf/TODO.md` "Known limitations / follow-ups".
 
 ### Invoice create / delete
@@ -367,7 +388,7 @@ accepted (`assertSelectOnly`, client-side, before any HTTP call): the statement 
 DML/DDL keywords (`INSERT UPDATE DELETE DROP ALTER CREATE TRUNCATE MERGE GRANT REVOKE EXEC EXECUTE CALL`)
 outside string literals / quoted identifiers / comments are rejected (`deleted_at` is fine).
 `create data-query` is therefore a read-only invocation (no production confirmation); `delete data-query`
-still confirms. *Live-verified on intQA 2026-11-25:* `.jsonl` and `--format CSV` downloads work, no
+still confirms. *Live-verified on intQA 2026-11-25 (download, redaction, failed job) and the SELECT download/redaction re-verified 2026-11-27; the pre-network refusals were verified 2026-11-25 only:* `.jsonl` and `--format CSV` downloads work, no
 presigned URL reaches disk, no bearer header is sent to S3, a failed job prints `errorMessage` and exits
 non-zero, and non-SELECT/multi-statement SQL is refused with zero requests. Completed/failed jobs cannot
 be deleted (`not in accepted or in_progress status`). Remaining known gaps and follow-ups are listed in
@@ -452,7 +473,7 @@ Key traversal rules:
 - **product-rate-plan** (always) → parent product; pull also → charges (ZOQL)
 - **product-rate-plan-charge** (always) → parent product-rate-plan
 - **invoice/credit-memo/debit-memo** push/delete → parent account; invoice/credit-memo also → bill-run (invoice via `billRunId`, credit-memo via `sourceId`) on every action
-- **bill-run** (always) → parent account, invoices (ZOQL), credit-memos (`GET /v1/credit-memos?sourceId=<billRunNumber>`). No debit-memo traversal (no link on this tenant; ZOQL `DebitMemo` is INVALID_TYPE — live-verified on intQA 2026-11-25)
+- **bill-run** (always) → parent account, invoices (ZOQL), credit-memos (`GET /v1/credit-memos?sourceId=<billRunNumber>`). No debit-memo traversal (no link on this tenant; ZOQL `DebitMemo` is INVALID_TYPE — live-verified on intQA 2026-11-25; the traversal fix re-verified live 2026-11-27)
 
 **Standalone (no edges, never traversed):** `workflow`, `billing-template`, `data-query`. These
 are absent from `ENDPOINTS`/`applyRules` in `dependency-graph.ts` entirely, so they are always

@@ -59,22 +59,36 @@ Source: `ZDF-GAP-ANALYSIS-FINT-17214.md`. Implemented on branch `zdf-dm-enhancem
 - [x] **G8** Installer copies `zdf/` and `ndf/` with `cp -R` so `node_modules/.bin` symlinks survive (`scripts/test-install-symlinks.sh`)
 - [x] `Active environment: <name>` printed before every write
 
-### Live verification (intQA, 2026-11-25)
+### Live verification (intQA)
 
 Verified read/write against **intQA only** (`rest.test.zuora.com`, `isProduction:false`); **no StagingUAT or
-Production call was made.** Acceptance-criteria checklist: **47 PASS, 3 FAIL (all fixed on the branch), 3 N/A**.
-- FAIL, fixed: AC-5.2 `list … --source-id` (F1), AC-5.1 debit-memo count (F2), AC-1.2 version threshold (F3);
-  plus F4 (`pull bill-run` never traversed its credit memos), F6 (`post credit-memo` printed `balance=undefined`),
-  F12 (`--status` case-sensitivity).
-- N/A: AC-1.7 (the 0.52 tax figure depends on StagingUAT Avalara; intQA computed 0 tax, so the printed values
-  were asserted equal to the API's), AC-2.3 (production block: intQA is the only permitted tenant; unit/wiring
-  tests only), AC-7.3 (`.gitignore` check: the output dir was under `/tmp`, not a git repo).
-- Verified facts (tax endpoint, number lookups, list keys/params, bill-run link, charge-shape matrix) are
-  recorded in `CLAUDE.md` and `README-ZDF.md` with provenance "live-verified on intQA 2026-11-25".
-- **Leftover test records on intQA (cannot be deleted; no business data):** 3 Completed bill runs
-  `BR-00005234`, `BR-00005235`, `BR-00005236` (Zuora cannot delete a Completed run; ZDF has no
-  `delete bill-run`) and 7 data-query jobs (Completed/Failed jobs are not deletable; job metadata only).
-  Everything else the run created was deleted.
+Production call was made in either run.**
+- **First run, 2026-11-25 (against pre-fix code @5cd2394):** acceptance-criteria checklist **47 PASS, 3 FAIL,
+  3 N/A**.
+  - The 3 FAILs (all fixed afterwards): AC-5.2 `list … --source-id` (F1), AC-5.1 debit-memo count (F2),
+    AC-1.2 version threshold (F3).
+  - Separate findings, not among the 3 FAILs: F4 (`pull bill-run` never traversed its credit memos; an extra
+    finding), F6 (`post credit-memo` printed `balance=undefined`; a cosmetic PASS), F12 (`--status`
+    case-sensitivity; Info).
+  - N/A: AC-1.7 (the 0.52 tax figure depends on StagingUAT Avalara; intQA computed 0 tax, so the printed
+    values were asserted equal to the API's), AC-2.3 (production block: intQA is the only permitted tenant;
+    unit/wiring tests only), AC-7.3 (`.gitignore` check: the output dir was under `/tmp`, not a git repo).
+- **Fixes landed** on the branch (commits 8bdcd8b..2dab710).
+- **Re-verification run, 2026-11-27 (dist built at 2dab710): 24/24 PASS, 0 FAIL.** Covered live: F1
+  (`--source-id` number/id, case-insensitive `--status`, debit `--source-id` fail-fast), F2 (report, debit
+  line, zero-document warning, runnable hint), F3 (normalization at unset/330.0, as-written warning at 257.0),
+  F4 (pull traversal), F6 (post output), plus regression checks (tax lines, apply/unapply, data-query,
+  `--debug` secret scan, `Active environment` line). **Not run live:** re-posting an already-Posted memo
+  (blocked; unit-tested only), the production block, 256.0/329.0 as-written behaviour.
+- Verified tenant facts (tax endpoint, number lookups, list keys/params, bill-run link, charge-shape matrix)
+  are recorded in `CLAUDE.md` and `README-ZDF.md` with provenance "live-verified on intQA 2026-11-25".
+- **Leftover test records on intQA (15 in total; cannot be deleted; no business data):**
+  - 6 Completed bill runs `BR-00005234`, `BR-00005235`, `BR-00005236` (first run) and `BR-00005237`,
+    `BR-00005238`, `BR-00005239` (re-verification). Zuora cannot delete a Completed run; ZDF has no
+    `delete bill-run`.
+  - 9 data-query jobs: 7 from the first run (Completed/Failed jobs are not deletable) and 2 Completed jobs
+    from the re-verification. Job metadata only.
+  - Everything else either run created was deleted (Posted documents via the account cascade).
 
 ### Known limitations / follow-ups
 
@@ -93,7 +107,18 @@ Production call was made.** Acceptance-criteria checklist: **47 PASS, 3 FAIL (al
   can delete the file just written by a push-create on a repeated cross-tenant push-create. Needs a ticket and a test.
 - **Invoice-scoped `create credit-memo|debit-memo --invoice … -f` writes no `_zdf` into the file** (F10); use the
   standalone path with `--map-to`.
-- **`delete account` on intQA is asynchronous and cascades** to the account's Posted documents (F9); documented.
+- **`delete account` on intQA is asynchronous and cascades** to the account's Posted documents (F9);
+  observed on intQA, not documented Zuora behavior.
+- **Tenant behavior observed once (N1, 2026-11-27) — verify before relying on it:** `post credit-memo` on a
+  bill-run-generated credit memo was followed one second later by a separate Draft invoice (earlier bill run,
+  same account) becoming Posted. ZDF sent nothing to the invoice; server-side and undocumented; the invoice
+  and its order became undeletable (clean up through the account cascade). Consider a `post credit-memo`
+  warning when the memo's `source` is `BillRun` (`src/commands/memo-actions.ts`).
+- **`list credit-memos|debit-memos --account <unknown>` hides Zuora's reason** (N3): prints `Could not resolve
+  account "…" to an id` and the 50000040 "Cannot find entity by key" only shows with `--debug`
+  (`src/helpers/list-memos.ts` `resolveAccountId`).
+- **Charge-shape "verified" list** could include `257.0 → productRatePlanChargeId+amount` (N2), or 257.0+
+  could normalize to the new shape (ruling call; `chargeShapeFor` in `src/helpers/memo-standalone.ts`).
 - **`unapply` over-amount is not pre-checked client-side** (F11); Zuora refuses it cleanly (53750030).
 - Deferred minors (from per-task reviews and fix waves):
   - Data query: CSV row count wrong for quoted newlines; a cancelled job does not surface `errorMessage`;
@@ -170,7 +195,8 @@ traversal), so direct OLI pull is not regularly exercised live — covered by un
 > submits→polls→`completed` (outputRows=5, dataFile returned). Docs updated (CLAUDE.md + README-ZDF.md).
 > The findings below are kept for history. **Correction note:** the first data-query fix (field rename only,
 > and a later `retries` removal) 400'd live — `retries` AND `output.target` are both required; fixed in
-> `c8fc0e3`. Remaining enhancement (low): the CLI writes the job incl. the `dataFile` URL but doesn't yet
+> `c8fc0e3`. Remaining enhancement (low; **historical — superseded**: `create data-query` now downloads the result and
+> redacts the presigned URL, see G7): the CLI wrote the job incl. the `dataFile` URL but did not
 > download/parse the result file.
 
 Surfaced during roll-out from a use-case-3 (catalog) read attempt on intQA — pull the PriceVantage
@@ -215,7 +241,7 @@ verification (resolve + `pull product <SKU>` against the live sandbox; never wri
 - **C. Fix the data-query body bug regardless of A/B** (`src/commands/data-queries.ts:64`): send the Data
   Query schema — `{ query: sql, outputFormat: 'JSON', compression: 'NONE', retries: 3 }` — and update the
   assertion in `src/__tests__/commands/data-queries.test.ts:64` (currently pins the wrong `{ queryString }`
-  shape). NOTE: Data Query is **async** (returns a result-file URL the CLI does not currently download), so
+  shape). NOTE: Data Query is **async** (returns a result-file URL; historical — the CLI now downloads it, see G7), so
   it's a poor fit for a quick ID lookup anyway — hence A/B are the better primary fixes. Still worth fixing
   since the command is advertised and currently 100% broken. (Full support later = poll the job to `completed`
   + download/parse the result file.)

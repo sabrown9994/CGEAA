@@ -368,7 +368,8 @@ account number or id). `--date` filters on the memo date (sent to the server as 
 `accountId`); `--status` is applied client-side and is case-insensitive. `--source-id` (credit memos only)
 takes the bill-run **number**; a 32-hex bill-run id is resolved to the number first. `list debit-memos
 --source-id` is refused because debit memos carry no bill-run link on this tenant. Output is capped by
-`--max-items`. (Live-verified on intQA 2026-11-25.)
+`--max-items`. (Server keys and parameters live-verified on intQA 2026-11-25; the `--source-id` / `--status` /
+debit-memo-refusal behaviour re-verified live on intQA 2026-11-27, 24/24 checks.)
 
 `list products` and `list workflows` are the discovery path when you don't know a record's current
 internal id (e.g. after a sandbox refresh re-mints ids): list to find the id, then `pull` it.
@@ -626,9 +627,11 @@ Rules, all checked **before** any request:
   the shape the active API version wants. **No version set** → `chargeId`+`memoItemAmount`; **`330.0`**
   (or higher) → `productRatePlanChargeId`+`amount`; **any other version → the lines are sent as written,
   with a warning** (the shape for those versions is unverified; the checks above still run).
-  *Live-verified on intQA 2026-11-25:* the default (and 224.4) accepts the old shape and `330.0` accepts
-  the new one; 256.0, 257.0 and 329.0 reject the old shape (`53920021 Invalid parameter(s)`), and
-  behaviour is non-monotonic across versions, so a plain ">= 330" rule is not safe. The FINT-17214 gap
+  *Tenant behaviour, live-verified on intQA 2026-11-25:* the default (and 224.4) accepts the old shape and
+  `330.0` accepts the new one; 256.0, 257.0 and 329.0 reject the old shape (`53920021 Invalid
+  parameter(s)`), and behaviour is non-monotonic across versions, so a plain ">= 330" rule is not safe.
+  *Re-verified live on intQA 2026-11-27 (24/24 checks):* the normalization above, and at `257.0` the lines
+  are sent as written with one warning (the new shape is accepted there, the old shape rejected). The FINT-17214 gap
   analysis (Production API) observed the same default-vs-330.0 split.
 - `taxItems` and `taxAutoCalculation` are **rejected anywhere in the body** — the tax engine always
   calculates the tax on charge-based memos and Zuora refuses both fields.
@@ -645,7 +648,7 @@ Rules, all checked **before** any request:
   create the new `{id, key}` is written to `_zdf.<activeEnv>` in the file.
 - `--account` may be an account number or a 32-hex id; a different account in the body is an error.
 - ZDF then prints status, total, tax total and the **tax lines** (name, jurisdiction, rate, amount, tax
-  date), plus the commands to post or discard a Draft. *Live-verified on intQA 2026-11-25:* the tax lines
+  date), plus the commands to post or discard a Draft. *Live-verified on intQA 2026-11-25 (and tax-line printing again on 2026-11-27):* the tax lines
   come from `GET /v1/{credit|debit}-memos/{id}/items/{itemId}/taxation-items` (lines under `data`; they
   are also embedded in the memo items response as `creditTaxItems` / `taxItems`). If the fetch fails the
   create still stands and ZDF warns `Could not fetch tax lines`.
@@ -662,11 +665,17 @@ Takes an id or a memo number (live-verified on intQA 2026-11-25: memo and invoic
 as well as the id; `GET /v1/bill-runs/{number}` does **not** — use the bill-run id). Only a `Draft` memo
 can be posted; anything else is refused with "already <status>; nothing changed". On success it prints
 `Posted — <kind> <number>: status=…, amount=…, taxAmount=…` and `balance=…` for a debit memo or
-`unappliedAmount=…` for a credit memo (credit memos have no `balance`). **Posted memos cannot be unposted
+`unappliedAmount=…` for a credit memo (credit memos have no `balance`); this output was re-verified live
+on intQA 2026-11-27. The "already <status>" refusal was live-verified 2026-11-25 (pre-fix code); the
+current message form is unit-tested only. **Posted memos cannot be unposted
 or deleted on this tenant** (`BILLING_DOCUMENT_UNPOST_DISABLED`) with the memo/invoice `delete` verbs, so
 review the tax first. (`delete account` on intQA is asynchronous and cascade-deleted the account's Posted
-invoices and memos there — live-verified 2026-11-25; `account` is a financial resource, so it stays gated
-on production.)
+invoices and memos there — observed on intQA 2026-11-25 and 2026-11-27, not documented Zuora behavior;
+`account` is a financial resource, so it stays gated on production.) *Tenant behavior observed once
+(2026-11-27) — verify before relying on it:* posting a bill-run-generated credit memo was followed one
+second later by a separate Draft invoice from an earlier bill run on the same account becoming Posted
+(ZDF sent nothing to the invoice; server-side, undocumented). That invoice and its order then could not
+be deleted.
 
 #### Apply / unapply a credit memo
 
@@ -697,7 +706,7 @@ cgeaa zuora unapply credit-memo CM00005678 --debit-memo DM00001234 --amount 10.0
 #### Worked example (FINT-17214 style): replicate a debit memo on a child account, then offset it
 
 *Illustrative — identifiers are placeholders; not an executed transcript.* (The individual commands were
-exercised live on intQA on 2026-11-25 with different data. Debit memos also take a date and account hint:
+exercised live on intQA on 2026-11-25 and 2026-11-27 with different data. Debit memos also take a date and account hint:
 `list debit-memos --account <acct> --date <yyyy-mm-dd>` is how you find memos from a bill run, since they
 cannot be filtered by bill run.)
 
@@ -751,7 +760,7 @@ environment is refused.
 
 **Limitations:**
 - **`create bill-run` executes real billing in the target tenant.** It is not a dry run: it generates real invoices and/or credit memos for the accounts/subscriptions in scope. The CLI prints a prominent warning before submitting the create. **Live-verified on intQA**: create, pull, and push-as-refetch all PASS.
-- **`create bill-run` waits and reports what it generated.** After the create it polls the run to a terminal status (default timeout 10 minutes), then prints the invoices and credit memos produced (numbers listed) and a `debit memos: not attributable …` line with a `list debit-memos --account … --date …` hint. `--no-wait` returns right after the create. If the run ends in `Error` the command fails with the run's error text; if it is still running when waiting stops, the output is marked `(partial)` with a hint to re-check with `list credit-memos --account … --source-id <billRunNumber>`; a completed run that generated no invoices or credit memos warns `generated no invoices or credit memos (…); target date …` (e.g. a target date with nothing billable). Use `list credit-memos|debit-memos` to look documents up later. *Live-verified on intQA 2026-11-25:* debit memos carry no bill-run link on this tenant (no `sourceId` field; `GET /v1/debit-memos?sourceId=` is rejected with 50000020; the ZOQL `DebitMemo` table does not exist), so only invoices and credit memos can be attributed to a run. Credit memos store the bill-run **number** in `sourceId`, and `?sourceId=` works only with that number. `GET /v1/bill-runs/{number}` does not accept a number (use the id).
+- **`create bill-run` waits and reports what it generated.** After the create it polls the run to a terminal status (default timeout 10 minutes), then prints the invoices and credit memos produced (numbers listed) and a `debit memos: not attributable …` line with a `list debit-memos --account … --date …` hint. `--no-wait` returns right after the create. If the run ends in `Error` the command fails with the run's error text; if it is still running when waiting stops, the output is marked `(partial)` with a hint to re-check with `list credit-memos --account … --source-id <billRunNumber>`; a completed run that generated no invoices or credit memos warns `generated no invoices or credit memos (…); target date …` (e.g. a target date with nothing billable). Use `list credit-memos|debit-memos` to look documents up later. *Report, debit line and zero-document warning re-verified live on intQA 2026-11-27. Tenant facts, live-verified on intQA 2026-11-25:* debit memos carry no bill-run link on this tenant (no `sourceId` field; `GET /v1/debit-memos?sourceId=` is rejected with 50000020; the ZOQL `DebitMemo` table does not exist), so only invoices and credit memos can be attributed to a run. Credit memos store the bill-run **number** in `sourceId`, and `?sourceId=` works only with that number. `GET /v1/bill-runs/{number}` does not accept a number (use the id).
 - **Bill runs cannot be updated** via the Zuora API. `push bill-run` re-fetches the latest data rather than writing anything.
 - **There is no `delete bill-run` command.** Zuora only deletes bill runs in **Pending** or **Canceled** status, but a bill run created via the API runs to **Completed** almost immediately, so a delete would always be rejected. The command was removed rather than left as a guaranteed-failure stub.
 
@@ -859,7 +868,8 @@ so there is no `push`.
   `delete data-query` still asks.
 - `data-query` is **standalone**: it participates in no dependency traversal.
 - Live-verified on intQA 2026-11-25: `.jsonl` and `--format CSV` downloads, no presigned URL on disk, no bearer
-  sent to S3, failed-job `errorMessage`, and the pre-network SELECT-only refusals. Completed/failed jobs cannot
+  sent to S3, failed-job `errorMessage`, and the pre-network SELECT-only refusals (download and redaction
+  re-verified 2026-11-27). Completed/failed jobs cannot
   be deleted afterwards.
 
 **Known limitations / follow-ups:** see `zdf/TODO.md` "Known limitations / follow-ups" (template-product scaffold,
