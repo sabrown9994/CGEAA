@@ -59,18 +59,64 @@ Source: `ZDF-GAP-ANALYSIS-FINT-17214.md`. Implemented on branch `zdf-dm-enhancem
 - [x] **G8** Installer copies `zdf/` and `ndf/` with `cp -R` so `node_modules/.bin` symlinks survive (`scripts/test-install-symlinks.sh`)
 - [x] `Active environment: <name>` printed before every write
 
-**Not yet verified live (to be confirmed against intQA):** the taxation-items endpoint path used for tax-line display; the debit-memo `?sourceId=` bill-run lookup; whether memo GET accepts memo numbers (not just ids); list response key casing (`debitmemos` vs `debitMemos`); the `zuora-version >= 330` charge-shape threshold.
+### Live verification (intQA, 2026-11-25)
 
-### Deferred follow-ups (minor, from the per-task reviews)
+Verified read/write against **intQA only** (`rest.test.zuora.com`, `isProduction:false`); **no StagingUAT or
+Production call was made.** Acceptance-criteria checklist: **47 PASS, 3 FAIL (all fixed on the branch), 3 N/A**.
+- FAIL, fixed: AC-5.2 `list … --source-id` (F1), AC-5.1 debit-memo count (F2), AC-1.2 version threshold (F3);
+  plus F4 (`pull bill-run` never traversed its credit memos), F6 (`post credit-memo` printed `balance=undefined`),
+  F12 (`--status` case-sensitivity).
+- N/A: AC-1.7 (the 0.52 tax figure depends on StagingUAT Avalara; intQA computed 0 tax, so the printed values
+  were asserted equal to the API's), AC-2.3 (production block: intQA is the only permitted tenant; unit/wiring
+  tests only), AC-7.3 (`.gitignore` check: the output dir was under `/tmp`, not a git repo).
+- Verified facts (tax endpoint, number lookups, list keys/params, bill-run link, charge-shape matrix) are
+  recorded in `CLAUDE.md` and `README-ZDF.md` with provenance "live-verified on intQA 2026-11-25".
+- **Leftover test records on intQA (cannot be deleted; no business data):** 3 Completed bill runs
+  `BR-00005234`, `BR-00005235`, `BR-00005236` (Zuora cannot delete a Completed run; ZDF has no
+  `delete bill-run`) and 7 data-query jobs (Completed/Failed jobs are not deletable; job metadata only).
+  Everything else the run created was deleted.
 
-- Data query: multi-statement SQL (`SELECT 1; DROP …`) passes the client guard (server enforces SELECT-only); CSV row count wrong for quoted newlines; a cancelled job does not surface `errorMessage`; non-debug error snippet and the request-body debug log (SQL) are not redacted.
-- `list`: `--status` match is case-sensitive; `toRelative` keeps the base path of `nextPage`.
-- `reasonText`: no length cap on the JSON fallback / `errors[]`; null `code`/`message` entries print "null"; arrays of Errors render `[{}]`.
-- Bill-run documents: ZOQL quote escaping; `timeoutMs: Infinity` guard; a timed-out run loses its still-running context in `listBillRunDocuments`; zero-document partial runs print noisy zero lines; `MAX_DEBIT_PAGES` name is stale (caps credit memos too).
-- Standalone create: dropped-account-field warning; credit-memo body `autoPay` passthrough; non-atomic `-f` rewrite; case-sensitive tax-key and read-only-key matching; `__c` keys skipped at every depth; no depth cap on the recursive tax walk; no decimal-precision check on charge amounts.
-- post/apply/unapply: PUT id not `encodeURIComponent`'d (server-supplied); no warning if the re-read status is still not Posted; the before-state line omits account/currency (cross-account); `--amount` rejects `86.670`; empty target keys; the production prompt precedes flag validation; the "may have been recorded" hint can be a false positive when auth fails before the PUT, and a 408 is treated as a definite refusal.
-- `--map-to` / snapshots: an ambiguous `--map-to` id match silently picks the first; a path-form `--map-to` is not kind-checked; snapshot writes are not atomic; no `~` expansion for `--output-dir`; `--force` is accepted silently on non-pull verbs.
-- **AC-3.5 payment unapply** — not implemented (see G3 above).
+### Known limitations / follow-ups
+
+- **`template product` scaffold is rejected by the Commerce API** (pre-existing, F5, `src/commands/templates.ts`).
+  Needed changes (working body is in the live report): add `custom_fields` `Item__c` / `ProductFamily__c` on the
+  product (the scaffold's `item__c` is unknown), use `bill_cycle: {type:"default_from_customer",
+  period:"bill_cycle_period_month", period_alignment:"align_to_charge", timing:"in_advance"}` instead of
+  `"default"`, drop `state`, and use `category: "base"`.
+- **`delete` prints a scary `Failed to re-fetch <kind> …: 50000040` before the success line** (F7, pre-existing;
+  the expected disappearance is reported as a warning). Deleting a bill-run Draft invoice may also print a
+  spurious "Could not cancel invoice" before deleting anyway.
+- **PascalCase error keys (`Message` / `Code`) are not parsed** (F8): e.g. `/v1/object` errors print raw JSON
+  (`extractZuoraErrors` in `src/api/client.ts`).
+- **Payment unapply is not implemented** (AC-3.5): unapply the payment via the Zuora UI/support, outside ZDF.
+- **`deleteStaleSourceFile` risk** (pre-existing, `src/helpers/upsert-command.ts`): its any-`_zdf`-id fallback
+  can delete the file just written by a push-create on a repeated cross-tenant push-create. Needs a ticket and a test.
+- **Invoice-scoped `create credit-memo|debit-memo --invoice … -f` writes no `_zdf` into the file** (F10); use the
+  standalone path with `--map-to`.
+- **`delete account` on intQA is asynchronous and cascades** to the account's Posted documents (F9); documented.
+- **`unapply` over-amount is not pre-checked client-side** (F11); Zuora refuses it cleanly (53750030).
+- Deferred minors (from per-task reviews and fix waves):
+  - Data query: CSV row count wrong for quoted newlines; a cancelled job does not surface `errorMessage`;
+    non-debug client error snippet and the request-body debug log (SQL) not redacted; `redact.ts`
+    `X-Amz-` pattern can backtrack on huge keys; JSON-form `access_token` not scrubbed; `ensureToken`
+    failures can leave raw AxiosErrors; Bearer scrubber over-redacts.
+  - `list`: `toRelative` keeps the base path of `nextPage`; `--source-id` not trimmed/case-normalised and a blank
+    credit-memo `--source-id` is silently ignored; `listByKey` `reasonsText` does `String()` on an object message.
+  - `reasonText`: no length cap; null `code`/`message` entries print "null"; arrays of Errors render `[{}]`.
+  - Bill-run documents: ZOQL quote escaping; `timeoutMs: Infinity` guard; a timed-out run loses its
+    still-running context; "WAS created and executed" wording while still processing; `rulesBillRun`
+    credit-memo traversal has no pagination.
+  - Standalone create: dropped-account-field warning; credit-memo body `autoPay` passthrough; non-atomic `-f`
+    rewrite; case-sensitive tax-key/read-only-key matching; no depth cap on the tax walk; no decimal-precision
+    check; `parseFloat` accepts `330abc`/`1e3`/`Infinity` as >= 330.
+  - post/apply/unapply: PUT id not `encodeURIComponent`'d; no warning if the re-read status is not Posted;
+    before-state line omits account/currency; `--amount` rejects `86.670`; the production prompt precedes flag
+    validation; the "may have been recorded" hint can be a false positive when auth fails before the PUT.
+  - `--map-to` / snapshots: an ambiguous id match silently picks the first; a path-form `--map-to` is not
+    kind-checked; snapshot writes are not atomic; no `~` expansion for `--output-dir`; `--force` is accepted
+    silently on non-pull verbs.
+  - Installer test not wired to CI; the symlink test only checks the first `cp` line.
+
 
 ---
 

@@ -39,7 +39,7 @@ export function buildProgram(): Command {
     .option('--no-caps', 'disable all pull caps (row/node/item) for this run — may take a long time on large tenants')
     .option('--unbounded', 'alias for --no-caps')
     .option('-y, --yes', 'assume "yes" for the production write confirmation (for non-interactive/CI use)')
-    .option('--allow-prod-financial', 'permit create/push/delete of financial resources against a PRODUCTION environment')
+    .option('--allow-prod-financial', 'permit create/push/delete/post/apply/unapply of financial resources against a PRODUCTION environment')
     .option('--output-dir <path>', 'read/write local files under <path> for this run (overrides ZDF_OUTPUT_DIR; e.g. keep a second tenant\'s pulls apart)')
     .option('--force', 'let pull overwrite a local file that holds ANOTHER environment\'s data (refused by default)');
 

@@ -109,7 +109,9 @@ deliberately pending approval — see `ndf/CLAUDE.md` "NDF in CI/CD" and `ndf/TO
 ZDF's debit/credit-memo capabilities (FINT-17214) are on the `zdf-dm-enhancements` branch, **pending merge**
 to `main`: standalone charge-based `create debit-memo|credit-memo --account`, `post`, `apply`/`unapply
 credit-memo`, `list credit-memos|debit-memos`, global `--zuora-version` / `--output-dir` / `--force`, the
-bill-run document report, and data-query result download. See `zdf/CLAUDE.md` and `zdf/README-ZDF.md`.
+bill-run document report, and data-query result download. Live-verified against intQA on 2026-11-25
+(findings fixed on the branch). See `zdf/CLAUDE.md` and `zdf/README-ZDF.md`; open follow-ups are in
+`zdf/TODO.md` "Known limitations / follow-ups".
 
 ## Salesforce bash conventions
 

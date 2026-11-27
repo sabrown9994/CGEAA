@@ -108,7 +108,7 @@ cgeaa zuora apply   credit-memo <cm> (--invoice <inv> | --debit-memo <dm>) [--am
 cgeaa zuora unapply credit-memo <cm> (--invoice <inv> | --debit-memo <dm>) --amount <n>
 # Find documents: memos for an account, or what a bill run generated
 cgeaa zuora list credit-memos --account <acct> [--date yyyy-mm-dd] [--source-id <billRun>] [--status <s>]
-cgeaa zuora list debit-memos  --account <acct> [...same flags]
+cgeaa zuora list debit-memos  --account <acct> [--date …] [--status <s>]   # no --source-id (refused)
 ```
 
 Rules to respect (the CLI enforces them; explain them to the user):
@@ -118,7 +118,8 @@ Rules to respect (the CLI enforces them; explain them to the user):
   never be unposted or deleted** on this tenant, so keep posting minimal on test runs.
 - The body needs `charges[]` (`productRatePlanChargeId` + `amount`; the older `chargeId` +
   `memoItemAmount` is also accepted). ZDF sends the shape the API version wants — new shape iff
-  `--zuora-version` >= 330, else the old one. Pulled memo files (with `id`, `status`, `items`, …) are
+  `--zuora-version` is `330.0`+, the old one when no version is set, and any other version is sent as
+  written with a warning (unverified; live-verified only for unset and 330.0). Pulled memo files (with `id`, `status`, `items`, …) are
   rejected as a body; build a clean `charges[]` file.
 - `--auto-pay` is explicit and debit-memo only (default off, so an offsetting memo cannot trigger a
   card charge). A body `autoPost:true`/`autoPay:true` is refused without the matching flag.
@@ -130,12 +131,20 @@ Rules to respect (the CLI enforces them; explain them to the user):
   the request "may have been recorded" — re-check balances/status before retrying.
 - **Payment unapply is not implemented** (deferred): do it in the Zuora UI (unapply the payment from
   the invoice), then `apply credit-memo`.
-- *Not yet verified live (to be confirmed against intQA):* the tax-line (taxation-items) endpoint,
-  memo GET by memo **number**, the `?sourceId=` debit-memo lookup, list key casing, and the >= 330
-  threshold. If one of these misbehaves, use the memo id and say so.
+- *Live-verified on intQA 2026-11-25:* tax lines come from `…/items/{itemId}/taxation-items`; memo and
+  invoice GETs accept the **number**, but `GET /v1/bill-runs/{number}` does not (use the id); list keys
+  are lowercase; credit memos link to a bill run by its **number** in `sourceId`; debit memos have no
+  bill-run link (so `list debit-memos --source-id` is refused; use `--account` + `--date`).
+- `list … --status` is case-insensitive. `delete account` on intQA is asynchronous and cascade-deletes
+  that account's Posted invoices/memos (the "Posted memos can't be deleted" rule is for the memo/invoice
+  `delete` verbs); production stays gated.
+- Invoice-scoped `create … --invoice -f` writes no `_zdf` into the file (use the standalone path with
+  `--map-to`). Known limitations: see `zdf/TODO.md`.
 
-`create bill-run` executes real billing, then waits for the run and prints the invoices / credit memos /
-debit memos it generated (`--no-wait` to skip; use `list … --source-id <billRunNumber>` later).
+`create bill-run` executes real billing, then waits for the run and prints the invoices and credit memos
+it generated (`--no-wait` to skip; use `list credit-memos … --source-id <billRunNumber>` later). Debit
+memos cannot be attributed to a bill run on this tenant; the output says so and suggests
+`list debit-memos --account … --date …`.
 
 `create data-query <name> [-f file.sql] [--format JSON|CSV]` submits a SELECT, downloads the result to
 `data-queries/<jobId>.jsonl|.csv` and writes the job JSON with the presigned URL redacted. Result files

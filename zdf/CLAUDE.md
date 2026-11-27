@@ -33,7 +33,7 @@ open work items.
 | `src/commands/memo-actions.ts` | `post debit-memo\|credit-memo`, `apply credit-memo`, `unapply credit-memo`; `resolveMemo` (GET by id or number); `putNonIdempotent` (adds the "may have been recorded … re-check before retrying" hint to non-4xx failures of post/apply/unapply PUTs) |
 | `src/helpers/memo-map-to.ts` | `--map-to` for memo create: `prepareMapTo` (resolve/validate before any network call) and `applyMapTo` (never throws; records `_zdf[active] = {id, key}` onto a named snapshot) |
 | `src/helpers/list-memos.ts` | `list credit-memos\|debit-memos` (`--account` required; `--date`, `--source-id`, `--status`); case-insensitive response-key match; pagination loop guard; honours `--max-items` |
-| `src/helpers/bill-run-documents.ts` | `waitForBillRun` (poll to a terminal status; timeout returns the last record with a warning; tolerates 3 consecutive poll failures) and `listBillRunDocuments` (invoices / credit memos / debit memos a run generated) |
+| `src/helpers/bill-run-documents.ts` | `waitForBillRun` (poll to a terminal status; timeout returns the last record with a warning; tolerates 3 consecutive poll failures) and `listBillRunDocuments` (invoices and credit memos a run generated; debit memos are not attributable on this tenant) |
 | `src/helpers/reason-text.ts` | `reasonText(e)` — never-throw conversion of an Error / API reason object / cause chain to readable text (cycle- and depth-guarded); used for dependency-failure messages and the memo flows |
 | `src/helpers/redact.ts` | `redactPresigned(value)` — replaces presigned-S3 URLs (any string containing `X-Amz-`) and the `dataFile` key with `<redacted>` before a data-query job is written to disk or debug-logged |
 | `src/helpers/snapshot-options.ts` | Per-invocation state for global `--output-dir` / `--force` (dependency-free so `runCommand` can set it without importing mocked modules); re-exported via `file-io.ts` / `dependency-graph.ts` |
@@ -169,7 +169,9 @@ it cannot land on a different account (e.g. after a subscription ownership chang
 `{ "items": [ { "invoiceItemId, amount, skuName } ] }` — **each item requires `invoiceItemId`,
 `amount`, and a non-blank `skuName`** ("SKU name is blank" otherwise). Get `invoiceItemId` from
 `GET /v1/invoices/{id}/items`. **Create is live-verified** (Draft memo with items). `--auto-pay` and
-`--post` are rejected here (standalone-only).
+`--post` are rejected here (standalone-only). Unlike the standalone path, the invoice-scoped create
+writes **no `_zdf` entry into the `-f` file** (live-verified on intQA 2026-11-25, F10); use `--map-to`
+(standalone) or record the new id yourself.
 
 **2. Standalone charge-based (`--account`)** — `POST /v1/credit-memos` / `POST /v1/debit-memos` with
 `charges[]` (implemented in `src/helpers/memo-standalone.ts`; origin: FINT-17214 gap G1, see
@@ -177,12 +179,17 @@ it cannot land on a different account (e.g. after a subscription ownership chang
 (debit memos only), `--post`, `-f/--file`, `--map-to`. Rules (all enforced **before** any network call):
 - The body must carry a non-empty `charges[]`; each line needs `productRatePlanChargeId` + positive
   `amount` (or the older `chargeId` + `memoItemAmount`; a line mixing both shapes is rejected). ZDF
-  rewrites each line to the shape the active API version expects: `productRatePlanChargeId`+`amount` iff
-  `--zuora-version`/`ZDF_ZUORA_VERSION` is **>= 330**, else `chargeId`+`memoItemAmount`.
-  *Tenant facts (FINT-17214 gap analysis, observed against the Production tenant API — provenance:
-  ZDF-GAP-ANALYSIS-FINT-17214.md G1):* each version rejects the other shape (`53920021 Invalid
-  parameter(s)`). *Not yet verified live (to be confirmed against intQA): the >= 330 threshold itself;
-  the gap analysis only observed 330.0 vs the default.*
+  rewrites each line to the shape the active API version expects (`chargeShapeFor` in
+  `memo-standalone.ts`): **no version set** → `chargeId`+`memoItemAmount`; **`330.0`** (any version
+  >= 330) → `productRatePlanChargeId`+`amount`; **any other version is unverified → lines are sent as
+  written, with a warning** (validation still runs). *Live-verified on intQA 2026-11-25 (task 13 Q5):*
+  default, 224.4, 258–310 accept the old shape; 256.0 rejects `memoItemAmount`, 257.0 and 329.0 reject
+  `chargeId`+`memoItemAmount` (`53920021 Invalid parameter(s)`); 330.0 accepts the new shape. The
+  behaviour is **non-monotonic** (so a `>= 330` threshold was wrong for 256.0–329.x), and numbers like
+  258–310 are probably not real versions and fall back to the tenant default. Not testable through the
+  CLI (it always normalises): whether the new shape is accepted below 330 or the old shape rejected at
+  330. Earlier gap-analysis observation (Production API, G1): each shape is rejected by the other's
+  version.
 - `taxItems` / `taxAutoCalculation` are **rejected at any depth** (even `false`/`[]`) — the tax engine
   (Avalara) always calculates tax on charge-based memos; Zuora rejects both fields on this path.
 - Invoice-scoped item arrays (`items`, `invoiceItems`, `debitMemoItems`, `creditMemoItems`) and
@@ -202,35 +209,54 @@ it cannot land on a different account (e.g. after a subscription ownership chang
   `-f` is used).
 - After the create ZDF prints status / total / tax total and the **tax lines** (name, jurisdiction, rate,
   amount, tax date) fetched per memo item, then — for a Draft — the next-step hint (`post …` or
-  `delete …`). *Not yet verified live (to be confirmed against intQA): the taxation-items endpoint path
-  `/v1/{kind}s/{id}/items/{itemId}/taxation-items` used for tax-line display; if it fails the create
-  still succeeds and ZDF prints `Could not fetch tax lines: …`.*
+  `delete …`). *Live-verified on intQA 2026-11-25:* the tax-line endpoint is
+  `GET /v1/{credit|debit}-memos/{id}/items/{itemId}/taxation-items` with the lines under `data`
+  (`fetchTaxLines`); `/v1/{kind}-memo-items/{itemId}/taxation-items` does not exist. The same lines are
+  also embedded in `GET /v1/{kind}s/{id}/items` as `creditTaxItems` (credit memos) / `taxItems` (debit
+  memos). If the fetch fails the create still succeeds and ZDF prints `Could not fetch tax lines: …`.
 
 **Draft → inspect tax → post flow.** Because tax cannot be dictated, the only safe flow is: create Draft,
 review the tax lines, then `post` (or `delete` the Draft). **Posted memos can never be unposted or
 deleted on this tenant** (`BILLING_DOCUMENT_UNPOST_DISABLED` — FINT-17214 gap analysis), so `--post` on
-create is the exception, and ZDF warns that tax can no longer be inspected.
+create is the exception, and ZDF warns that tax can no longer be inspected. This holds for the
+memo/invoice `delete` verbs only: `delete account` on intQA is **asynchronous** (the account shows
+`Canceled` for ~10 s, then disappears) and **cascade-deleted the account's Posted invoices and Posted
+credit/debit memos (and their applications)** — live-verified on intQA 2026-11-25 (task 13 F9). `account`
+is a financial resource, so this stays gated on production (`--allow-prod-financial` + confirmation).
 
 **List and bill-run document discovery.** `list credit-memos|debit-memos --account <key>` (account number
 or id; required) `[--date yyyy-mm-dd] [--source-id <billRunNumberOrId>] [--status <s>]` prints a
 tab-separated table (`number status amount taxAmount unapplied|balance`). `--date` is sent as
-`creditMemoDate` / `debitMemoDate`; `--source-id` and `--status` are filtered client-side
-(`--status` is case-sensitive). Pagination follows `nextPage`, stops at `--max-items` with a warning.
-`create bill-run` now polls the run to a terminal status (default timeout 10 min, poll 3 s) and prints the
-invoices / credit memos / debit memos it generated (`--no-wait` skips both); an `Error` status fails the
-command with the run's error text, a timeout prints a partial-result warning, and a completed run with no
-documents warns ("generated no documents (target date …)"). *Not yet verified live (to be confirmed
-against intQA): the debit-memo `GET /v1/debit-memos?sourceId=` lookup used to attribute debit memos to a
-bill run (ZDF also requires a positive client-side `sourceId` match because the server may ignore the
-param), and the list response key casing (`debitmemos` vs `debitMemos` — ZDF matches the key
-case-insensitively so either works).*
+`creditMemoDate` / `debitMemoDate` (both honored server-side, as is `accountId`); `--status` is
+filtered client-side and is **case-insensitive**. `--source-id` takes the bill-run **number** (credit
+memos only): a 32-hex id is resolved to the number via `GET /v1/bill-runs/{id}`, the number is sent as
+`?sourceId=` and also matched client-side. `list debit-memos --source-id` is **refused** before any
+request — debit memos carry no bill-run link on this tenant. Pagination follows `nextPage`, stops at
+`--max-items` with a warning. `create bill-run` polls the run to a terminal status (default timeout 10
+min, poll 3 s) and prints the **invoices and credit memos** it generated (`--no-wait` skips both); debit
+memos are not attributable, so it prints a `debit memos: not attributable …` line with a
+`list debit-memos --account … --date …` hint. An `Error` status fails the command with the run's error
+text, a timeout prints a partial-result warning, and a completed run with no invoices/credit memos warns
+("generated no invoices or credit memos … target date …").
+
+*Live-verified on intQA 2026-11-25 (task 13 Q2–Q4):* list response keys are lowercase
+(`creditmemos` / `debitmemos`; ZDF reads them case-insensitively); a credit memo from a bill run stores
+the bill-run **number** in `sourceId` (`source: "BillRun"`), and `GET /v1/credit-memos?sourceId=` works
+only with that number (the 32-hex id returns 0); debit memos have **no `sourceId` field** and
+`GET /v1/debit-memos?sourceId=` returns HTTP 200 `success:false` 50000020 "Cannot resolve parameter";
+the ZOQL `DebitMemo` table does not exist (`INVALID_TYPE`), so `pull bill-run` traverses invoices and
+credit memos only. `sourceType=` is rejected as a list parameter. Data Query: the table is `billingrun`
+(number column `billingrunnumber`), `debitmemo` has no bill-run column. `GET /v1/bill-runs/{number}` does
+**not** accept the number (use the id). HTTP-200 `success:false` list responses throw (`listByKey`).
 
 **Post / apply / unapply** (`src/commands/memo-actions.ts`):
 - `post debit-memo|credit-memo <idOrNumber>` → `PUT /v1/{kind}s/{id}/post`. Refuses a memo that is not
-  `Draft` ("is already X; nothing changed"). Re-reads and prints status/amount/tax/balance afterwards.
-  *Not yet verified live (to be confirmed against intQA): whether `GET /v1/{kind}s/{key}` accepts a
-  memo **number** (not only the id) — `resolveMemo` relies on it, as do apply/unapply for the credit
-  memo and the debit-memo/invoice target.*
+  `Draft` ("is already X; nothing changed"). Re-reads and prints
+  `Posted — <kind> <number>: status, amount, taxAmount` plus `balance` (debit memo) or `unappliedAmount`
+  (credit memos have no `balance`). *Live-verified on intQA 2026-11-25:* `GET /v1/credit-memos/{key}`,
+  `/v1/debit-memos/{key}` and `/v1/invoices/{key}` accept the **number** as well as the id (an unknown
+  number → HTTP 200 `success:false` 50000040); `resolveMemo` and apply/unapply rely on it. Bill runs do
+  not (`GET /v1/bill-runs/{number}` → 50000040; use the id).
 - `apply credit-memo <cm> (--invoice <inv> | --debit-memo <dm>) [--amount <n>]` →
   `PUT /v1/credit-memos/{id}/apply` with `{invoices:[{invoiceId,amount}]}` or
   `{debitMemos:[{debitMemoId,amount}]}`. Exactly one target flag. Both documents must be **Posted**;
@@ -259,6 +285,11 @@ step is needed — a Draft memo isn't applied to its invoice yet (application ha
 Status spelling is Zuora's single-L `Canceled`. **Live-verified end-to-end (2026-08-21):**
 account → Posted invoice → Draft credit + debit memos → `cgeaa zuora delete {memo}` (GET → cancel →
 delete) → both confirmed gone, throwaway account cascade-deleted. Branches also unit-tested.
+
+**Known limitations / follow-ups** (template-product scaffold rejected by the Commerce API, scary
+"Failed to re-fetch…" after a successful delete, PascalCase error keys, payment unapply, the
+`deleteStaleSourceFile` risk, deferred minors, and the 2026-11-25 live-verification record): see
+`zdf/TODO.md` "Known limitations / follow-ups".
 
 ### Invoice create / delete
 
@@ -331,8 +362,16 @@ is written **redacted** (`redactPresigned`: `dataFile` and any string containing
 FINT-17210 leak). `--debug` request/response logging is redacted the same way and a failed download is
 rethrown sanitized (axios errors embed the URL). A failed job surfaces the server's `errorMessage`
 (re-fetching the job if the poll response lacked it); `0 rows` is a warning. Only SELECT SQL is
-accepted (`assertSelectOnly`, client-side, before any HTTP call). Remaining known gaps are listed in
-`TODO.md` "Deferred follow-ups".
+accepted (`assertSelectOnly`, client-side, before any HTTP call): the statement must start with
+`SELECT` (or `WITH … SELECT`), more SQL after a `;` (multi-statement) is rejected, and whole-word
+DML/DDL keywords (`INSERT UPDATE DELETE DROP ALTER CREATE TRUNCATE MERGE GRANT REVOKE EXEC EXECUTE CALL`)
+outside string literals / quoted identifiers / comments are rejected (`deleted_at` is fine).
+`create data-query` is therefore a read-only invocation (no production confirmation); `delete data-query`
+still confirms. *Live-verified on intQA 2026-11-25:* `.jsonl` and `--format CSV` downloads work, no
+presigned URL reaches disk, no bearer header is sent to S3, a failed job prints `errorMessage` and exits
+non-zero, and non-SELECT/multi-statement SQL is refused with zero requests. Completed/failed jobs cannot
+be deleted (`not in accepted or in_progress status`). Remaining known gaps and follow-ups are listed in
+`TODO.md` "Known limitations / follow-ups".
 
 ### Workflows API — export/import model
 
@@ -413,7 +452,7 @@ Key traversal rules:
 - **product-rate-plan** (always) → parent product; pull also → charges (ZOQL)
 - **product-rate-plan-charge** (always) → parent product-rate-plan
 - **invoice/credit-memo/debit-memo** push/delete → parent account; invoice/credit-memo also → bill-run (invoice via `billRunId`, credit-memo via `sourceId`) on every action
-- **bill-run** (always) → parent account, invoices (ZOQL), credit-memos, debit-memos (ZOQL)
+- **bill-run** (always) → parent account, invoices (ZOQL), credit-memos (`GET /v1/credit-memos?sourceId=<billRunNumber>`). No debit-memo traversal (no link on this tenant; ZOQL `DebitMemo` is INVALID_TYPE — live-verified on intQA 2026-11-25)
 
 **Standalone (no edges, never traversed):** `workflow`, `billing-template`, `data-query`. These
 are absent from `ENDPOINTS`/`applyRules` in `dependency-graph.ts` entirely, so they are always
@@ -460,7 +499,7 @@ Use `--no-dependency` to skip all traversal. Essential for large accounts.
 | invoice | ✓ | ✓ | ✓ (`POST /v1/invoices`; accounting fields required in body) | ✓ (cancel-then-delete; disappearance poll) | |
 | credit-memo | ✓ | ✓ | ✓ (`--invoice <id>` invoice-scoped, `skuName` per item; OR `--account <key>` standalone charge-based, Draft by default) | ✓ (Draft→cancel→delete; Cancelled direct; Posted rejected) | ✓ (`list credit-memos --account …`) |
 | debit-memo | ✓ | ✓ | ✓ (`--invoice <id>` invoice-scoped, `skuName` per item; OR `--account <key>` standalone charge-based, Draft by default) | ✓ (Draft→cancel→delete; Cancelled direct; Posted rejected) | ✓ (`list debit-memos --account …`) |
-| bill-run | ✓ | re-fetch (no PUT) | ✓ (⚠ executes real billing; waits and reports generated invoices/credit memos/debit memos; `--no-wait` to skip) | — (removed; API-created runs reach Completed, undeletable) | |
+| bill-run | ✓ | re-fetch (no PUT) | ✓ (⚠ executes real billing; waits and reports generated invoices/credit memos; `--no-wait` to skip) | — (removed; API-created runs reach Completed, undeletable) | |
 | workflow | ✓ | ✓ | ✓ | ✓ | ✓ (`GET /workflows`, paginated, read-only) |
 | billing-template | ✓ (HTML only) | ✓ | ✓ | ✓ | ✓ |
 | data-query | ✓ | | ✓ (submits SELECT job, downloads result; `--format JSON\|CSV`) | ✓ (cancels job) | |
