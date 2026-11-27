@@ -186,14 +186,15 @@ describe('ADVERSARIAL waitForBillRun / listBillRunDocuments', () => {
     for (const s of [undefined, null, '', 'Pending', { status: 'Completed' }, ['Completed ']]) expect(isTerminalStatus(s)).toBe(false);
   });
 
-  it('debit memos: only a POSITIVE sourceId match is attributed (missing/other sourceId excluded, single warning)', async () => {
+  it('debit memos are never looked up (no bill-run link on this tenant, task 13 F2), even if the endpoint would return rows', async () => {
     mockApiGet.mockImplementation(async (url: string) =>
       url.startsWith('/v1/debit-memos')
-        ? { debitMemos: [{ id: 'd1', number: 'DM1', sourceId: 'BR-1' }, { id: 'd2', number: 'DM2' }, { id: 'd3', number: 'DM3', sourceId: 'BR-2' }, { id: 'd4', number: 'DM4', sourceId: '' }, { id: 'd5', number: 'DM5', sourceId: 'br-id' }] }
-        : { creditMemos: [] });
+        ? { debitmemos: [{ id: 'd1', number: 'DM1', sourceId: 'BR-1' }] }
+        : { creditmemos: [] });
     const docs = await listBillRunDocuments('br-id', 'BR-1');
-    expect(docs.debitMemos.map((d) => d.number)).toEqual(['DM1', 'DM5']);
-    expect(mockOutput.warn.mock.calls.filter((c) => /had no sourceId/.test(String(c[0])))).toHaveLength(1);
+    expect(docs).not.toHaveProperty('debitMemos');
+    expect(mockApiGet.mock.calls.some((c) => String(c[0]).startsWith('/v1/debit-memos'))).toBe(false);
+    expect(mockApiQuery.mock.calls.some((c) => /DebitMemo/i.test(String(c[0])))).toBe(false);
   });
 
   it('pagination: cycle stops, and page cap (10) marks the lookup truncated', async () => {
@@ -227,7 +228,7 @@ describe('ADVERSARIAL create bill-run (command)', () => {
     mockApiPost.mockResolvedValue({ success: true, id: 'br-id' });
     mockApiGet.mockImplementation(async (url: string) => (url.startsWith('/v1/bill-runs/') ? { status: 'Completed', billRunNumber: 'BR-1' } : {}));
     expect(await run('create', 'bill-run', 'n', '-f', bodyFile({ targetDate: '2020-01-01' }))).toBe(0);
-    expect(texts()).toMatch(/Bill run BR-1 generated no documents \(target date 2020-01-01\)/);
+    expect(texts()).toMatch(/Bill run BR-1 generated no invoices or credit memos \(debit memos cannot be attributed on this tenant\); target date 2020-01-01/);
   });
 
   it('--no-wait makes exactly one POST and no polling', async () => {
@@ -243,12 +244,13 @@ describe('ADVERSARIAL create bill-run (command)', () => {
     mockApiGet.mockImplementation(async (url: string) => {
       if (url.startsWith('/v1/bill-runs/')) return { status: 'Completed', billRunNumber: 'BR-1' };
       if (url.startsWith('/v1/credit-memos')) return { creditMemos: [{ id: 'c1', memoNumber: 'CM1', sourceId: 'BR-1' }, { id: 'c2', sourceId: 'BR-1' }] };
-      return { debitMemos: [{ id: 'd1', number: 'DM1', sourceId: 'BR-1' }] };
+      throw new Error(`unexpected GET ${url}`); // no debit-memo lookup (task 13 F2)
     });
     expect(await run('create', 'bill-run', 'n', '-f', bodyFile({ targetDate: '2026-11-30' }))).toBe(0);
     expect(texts()).toMatch(/1 invoice\(s\): INV1/);
     expect(texts()).toMatch(/2 credit memo\(s\): CM1, c2/);
-    expect(texts()).toMatch(/1 debit memo\(s\): DM1/);
+    expect(texts()).toMatch(/debit memos: not attributable to a bill run on this tenant — list them with: list debit-memos --account <acct> --date <invoice date>/);
+    expect(texts()).not.toMatch(/\d+ debit memo\(s\)/);
     expect(texts()).not.toContain('[object Object]');
   });
 });

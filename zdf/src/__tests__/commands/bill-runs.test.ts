@@ -9,8 +9,9 @@ const mockQuery = vi.hoisted(() => vi.fn());
 vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiPut: mockPut, apiDelete: mockDelete, apiQuery: mockQuery, setDebug: vi.fn(), setZuoraVersion: vi.fn(), setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
 
 const mockWarn = vi.hoisted(() => vi.fn());
+const mockInfo = vi.hoisted(() => vi.fn());
 vi.mock('../../helpers/output.js', () => ({
-  output: { success: mockSuccess, info: vi.fn(), error: vi.fn(), warn: mockWarn },
+  output: { success: mockSuccess, info: mockInfo, error: vi.fn(), warn: mockWarn },
 }));
 
 const mockResolve = vi.hoisted(() => vi.fn());
@@ -107,26 +108,28 @@ describe('zdf create bill-run (wait + report)', () => {
 
   it('waits and prints counts and numbers per type', async () => {
     mockWait.mockResolvedValue({ status: 'Completed', billRunNumber: 'BR-9' });
-    mockList.mockResolvedValue({ invoices: [{ id: '1', number: 'INV1' }, { id: '2', number: 'INV2' }], creditMemos: [{ id: '3', number: 'CM1' }], debitMemos: [] });
+    mockList.mockResolvedValue({ invoices: [{ id: '1', number: 'INV1' }, { id: '2', number: 'INV2' }], creditMemos: [{ id: '3', number: 'CM1' }] });
     await run();
     expect(mockWait).toHaveBeenCalledWith('brid');
     expect(mockList).toHaveBeenCalledWith('brid', 'BR-9');
     const msgs = mockSuccess.mock.calls.map((c) => String(c[0])).join('\n');
     expect(msgs).toMatch(/2 invoice\(s\).*INV1.*INV2/);
     expect(msgs).toMatch(/1 credit memo\(s\).*CM1/);
-    expect(msgs).toMatch(/0 debit memo\(s\)/);
+    // Debit memos cannot be attributed to a bill run on this tenant (task 13 F2): no count, a how-to line.
+    expect(msgs).not.toMatch(/debit memo\(s\)/);
+    expect(mockInfo).toHaveBeenCalledWith('debit memos: not attributable to a bill run on this tenant — list them with: list debit-memos --account <acct> --date <invoice date>');
   });
 
   it('warns with target date when no documents generated', async () => {
     mockWait.mockResolvedValue({ status: 'Completed', billRunNumber: 'BR-9' });
-    mockList.mockResolvedValue({ invoices: [], creditMemos: [], debitMemos: [] });
+    mockList.mockResolvedValue({ invoices: [], creditMemos: [] });
     await run();
-    expect(mockWarn).toHaveBeenCalledWith('Bill run BR-9 generated no documents (target date 2026-01-31)');
+    expect(mockWarn).toHaveBeenCalledWith('Bill run BR-9 generated no invoices or credit memos (debit memos cannot be attributed on this tenant); target date 2026-01-31');
   });
 
   it('timeout (non-terminal): no zero-doc warning, prints still-running warning', async () => {
     mockWait.mockResolvedValue({ status: 'Processing', billRunNumber: 'BR-9' });
-    mockList.mockResolvedValue({ invoices: [], creditMemos: [], debitMemos: [] });
+    mockList.mockResolvedValue({ invoices: [], creditMemos: [] });
     await run();
     const w = mockWarn.mock.calls.map((c) => String(c[0]));
     expect(w.some((m) => /generated no documents/.test(m))).toBe(false);

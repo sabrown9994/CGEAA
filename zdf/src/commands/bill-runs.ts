@@ -12,6 +12,24 @@ import { resolveAndSync, getLastPulledPath } from '../helpers/dependency-graph.j
 const RESOURCE = 'bill-run';
 const ENDPOINT = '/v1/bill-runs';
 
+/**
+ * How to find a run's debit memos. They cannot be attributed to a bill run on this tenant (no
+ * sourceId / bill-run link on debit memos; verified live on intQA, task 13), so point the user at
+ * `list debit-memos --account --date`, filled from the run record when it names exactly one account
+ * and an invoice date.
+ */
+export function debitMemoHint(run: Record<string, unknown>): string {
+  const filters = [run['filters'], run['billRunFilters']].find(Array.isArray) as unknown[] | undefined;
+  const accounts = new Set(
+    (filters ?? [])
+      .map((f) => (f && typeof f === 'object' ? (f as Record<string, unknown>)['accountId'] : undefined))
+      .filter((a): a is string => typeof a === 'string' && a !== '')
+  );
+  const account = accounts.size === 1 ? [...accounts][0] : '<acct>';
+  const date = typeof run['invoiceDate'] === 'string' && run['invoiceDate'] ? run['invoiceDate'] : '<invoice date>';
+  return `list debit-memos --account ${account} --date ${date}`;
+}
+
 function getOrCreate(program: Command, name: string, description: string): Command {
   return program.commands.find((c) => c.name() === name) ?? program.command(name).description(description);
 }
@@ -64,6 +82,7 @@ export function register(program: Command): void {
         }
         // The bill run has EXECUTED by now: a failed document lookup must not look like a failed
         // command (a CI retry / user re-run would bill again). Warn loudly and exit 0.
+        const debitHint = debitMemoHint(run);
         let docs: Awaited<ReturnType<typeof listBillRunDocuments>>;
         try {
           docs = await listBillRunDocuments(res.id, number === res.id ? undefined : number);
@@ -71,13 +90,14 @@ export function register(program: Command): void {
           output.warn(
             `Bill run ${number} (id ${res.id}) WAS created and executed; could not list the documents it generated ` +
             `(${reasonText(e)}). Do NOT re-run \`create bill-run\`. Find them with ` +
-            `\`list credit-memos --account <account> --source-id ${number}\` (and \`list debit-memos\`, or the ` +
-            `bill run's invoices in Zuora).`
+            `\`list credit-memos --account <account> --source-id ${number}\`, the bill run's invoices in Zuora, ` +
+            `and (debit memos cannot be attributed to a bill run on this tenant) \`${debitHint}\`.`
           );
           return;
         }
         const fmt = (label: string, d: DocRef[]) =>
           `${d.length} ${label}(s)${d.length ? `: ${d.map((x) => x.number || x.id).join(', ')}` : ''}`;
+        const debitLine = `debit memos: not attributable to a bill run on this tenant — list them with: ${debitHint}`;
         const settled = isTerminalStatus(status);
         if (!settled) {
           output.warn(
@@ -85,15 +105,19 @@ export function register(program: Command): void {
             `Re-check later with \`list credit-memos --account … --source-id ${number}\`.`
           );
         }
-        if (settled && !docs.invoices.length && !docs.creditMemos.length && !docs.debitMemos.length) {
-          const target = (body as { targetDate?: string } | null)?.targetDate ?? 'unspecified';
-          output.warn(`Bill run ${number} generated no documents (target date ${target})`);
+        if (settled && !docs.invoices.length && !docs.creditMemos.length) {
+          const target = (body as { targetDate?: string } | null)?.targetDate ?? (run['targetDate'] as string | undefined) ?? 'unspecified';
+          output.warn(
+            `Bill run ${number} generated no invoices or credit memos (debit memos cannot be attributed on this tenant); ` +
+            `target date ${target}`
+          );
+          output.info(debitLine);
           return;
         }
         output.success(`Bill run ${number} (${status || 'unknown'}) generated${settled ? '' : ' (partial)'}:`);
         output.success(fmt('invoice', docs.invoices));
         output.success(fmt('credit memo', docs.creditMemos));
-        output.success(fmt('debit memo', docs.debitMemos));
+        output.info(debitLine);
       })()
     );
 

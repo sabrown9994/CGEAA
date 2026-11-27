@@ -70,9 +70,11 @@ describe('ADVERSARIAL DEFECT candidates — create bill-run after billing execut
   });
 
   it('a malformed (non-array) list value is reported readably, not as a raw JS TypeError', async () => {
-    mockApiGet.mockImplementation(async (url: string) => (url.startsWith('/v1/debit-memos') ? { debitMemos: { id: 'x' } } : { creditMemos: [] }));
+    // (The debit-memo lookup was removed — task 13 F2 — so the malformed value is on the credit-memo list.)
+    mockApiGet.mockImplementation(async (url: string) => (url.startsWith('/v1/credit-memos') ? { creditMemos: { id: 'x' } } : {}));
     const e = await listBillRunDocuments('br-id', 'BR-1').then(() => null, (err: Error) => err);
-    if (e) expect(e.message).not.toMatch(/is not iterable/);
+    expect(e).toBeInstanceOf(Error);
+    expect((e as Error).message).not.toMatch(/is not iterable/);
   });
 });
 

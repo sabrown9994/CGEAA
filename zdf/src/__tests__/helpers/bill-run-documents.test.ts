@@ -44,23 +44,18 @@ describe('waitForBillRun', () => {
 });
 
 describe('listBillRunDocuments', () => {
-  it('collects invoices, credit memos and filtered debit memos', async () => {
+  it('collects invoices and credit memos; never looks up debit memos (no bill-run link on this tenant, task 13 F2)', async () => {
     mockQuery.mockResolvedValue([{ Id: 'i1', InvoiceNumber: 'INV1' }]);
     mockGet.mockImplementation(async (u: string) => {
-      if (u.startsWith('/v1/credit-memos')) return { creditMemos: [{ id: 'c1', memoNumber: 'CM1', sourceId: 'BR-1' }] };
-      return { debitmemos: [
-        { id: 'd1', memoNumber: 'DM1', sourceId: 'BR-1', sourceType: 'BillRun' },
-        { id: 'd2', memoNumber: 'DM2', sourceId: 'OTHER' },
-        { id: 'd4', memoNumber: 'DM4' },
-      ] };
+      if (u.startsWith('/v1/credit-memos')) return { creditmemos: [{ id: 'c1', memoNumber: 'CM1', sourceId: 'BR-1' }] };
+      throw new Error(`unexpected GET ${u}`);
     });
     const r = await listBillRunDocuments('brid', 'BR-1');
-    expect(r.invoices).toEqual([{ id: 'i1', number: 'INV1' }]);
-    expect(r.creditMemos).toEqual([{ id: 'c1', number: 'CM1' }]);
-    expect(r.debitMemos).toEqual([{ id: 'd1', number: 'DM1' }]);
-    expect(mockGet).toHaveBeenCalledWith(expect.stringContaining('/v1/debit-memos?sourceId=BR-1'));
-    expect(mockWarn).toHaveBeenCalledTimes(1);
-    expect(mockWarn).toHaveBeenCalledWith(expect.stringMatching(/1 debit memos had no sourceId/));
+    expect(r).toEqual({ invoices: [{ id: 'i1', number: 'INV1' }], creditMemos: [{ id: 'c1', number: 'CM1' }] });
+    expect(mockGet).toHaveBeenCalledWith('/v1/credit-memos?sourceId=BR-1&pageSize=40');
+    expect(mockGet.mock.calls.some((c) => String(c[0]).startsWith('/v1/debit-memos'))).toBe(false);
+    expect(mockQuery.mock.calls.some((c) => /DebitMemo/i.test(String(c[0])))).toBe(false);
+    expect(mockWarn).not.toHaveBeenCalled();
   });
 });
 
