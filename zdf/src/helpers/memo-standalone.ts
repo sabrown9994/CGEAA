@@ -5,15 +5,18 @@
 // account the user names (the invoice-scoped `--invoice` path always lands on the invoice's owner,
 // which is wrong after a subscription ownership change). Tenant facts this module encodes (found
 // live during FINT-17214, see ZDF-GAP-ANALYSIS-FINT-17214.md G1):
-//   - default API version: charge lines are `chargeId` + `memoItemAmount`; with `zuora-version:
-//     330.0` they are `productRatePlanChargeId` + `amount` (each version rejects the other shape);
+//   - charge-line field names depend on the API version (live intQA matrix, task 13 Q5): with NO
+//     `zuora-version` header `chargeId` + `memoItemAmount` work; with `330.0`
+//     `productRatePlanChargeId` + `amount` work; in between it is non-monotonic (the old shape is
+//     rejected at 256.0/257.0/329.0 but accepted at 224.4 and 258–310), so other versions get the
+//     user's lines as written;
 //   - `taxItems` / `taxAutoCalculation` are rejected on charge-based memos — the tax engine
 //     (Avalara) always calculates tax, so the only safe flow is Draft → inspect tax → post/delete;
 //   - a debit memo inherits `autoPay: true` from the account unless the body says otherwise, which
 //     for an offsetting memo risks a real card charge — so autoPay defaults to false here.
 // Every validation below runs BEFORE any network call.
 import { readFileSync, writeFileSync } from 'fs';
-import { apiGet, apiPost, zuoraVersionAtLeast } from '../api/client.js';
+import { apiGet, apiPost, getZuoraVersion, zuoraVersionAtLeast } from '../api/client.js';
 import { readResourceFile, writeResourceFile, renameResourceFile } from './file-io.js';
 import { output } from './output.js';
 import { assertSuccess, assertReadSuccess, ZuoraWriteResponse, ZuoraReadResponse } from './zuora-response.js';
@@ -27,7 +30,7 @@ type Rec = Record<string, unknown>;
 
 const HEX32 = /^[0-9a-f]{32}$/i;
 const TAX_KEYS = ['taxItems', 'taxAutoCalculation'] as const;
-/** Charge-line shapes: user-facing (and zuora-version >= 330) vs the tenant-default API version. */
+/** Charge-line shapes: user-facing (and zuora-version >= 330) vs no zuora-version header (tenant default). */
 const NEW_SHAPE = { id: 'productRatePlanChargeId', amount: 'amount' } as const;
 const OLD_SHAPE = { id: 'chargeId', amount: 'memoItemAmount' } as const;
 
@@ -80,17 +83,27 @@ export function resolveCreateMode(kind: MemoKind, opts: CreateFlags): 'invoice' 
   return 'account';
 }
 
+/** The charge-line output mode for the active API version — only the two live-verified ones rename. */
+function chargeShapeFor(): { kind: 'rename'; out: typeof NEW_SHAPE | typeof OLD_SHAPE } | { kind: 'as-written'; version: string } {
+  const v = getZuoraVersion();
+  if (v === undefined) return { kind: 'rename', out: OLD_SHAPE };
+  if (zuoraVersionAtLeast(330)) return { kind: 'rename', out: NEW_SHAPE };
+  return { kind: 'as-written', version: v };
+}
+
 /**
  * Accepts each charge line in either shape (`productRatePlanChargeId`+`amount` or
- * `chargeId`+`memoItemAmount`) and emits the shape the active API version expects: the new shape
- * iff `zuoraVersionAtLeast(330)`, else the old one. Every other key on the line is copied
- * untouched. Never mutates the input. Throws (naming `charges[i]`) on a non-object line, a line
+ * `chargeId`+`memoItemAmount`) and emits the shape the active API version expects. Only the
+ * live-verified versions are renamed (task 13 Q5): no `zuora-version` → the old shape; `>= 330` →
+ * the new shape. Any other version (set but < 330, or unparseable) behaves non-monotonically on this
+ * tenant, so the lines are sent EXACTLY as written, with one warning. Every other key on the line is
+ * copied untouched. Never mutates the input. Throws (naming `charges[i]`) on a non-object line, a line
  * mixing both shapes' keys, a missing/blank identifier, or an amount that isn't a positive finite
- * number.
+ * number — in every mode, before anything is warned or sent.
  */
 export function normalizeChargeLines(charges: Rec[]): Rec[] {
-  const out = zuoraVersionAtLeast(330) ? NEW_SHAPE : OLD_SHAPE;
-  return charges.map((line, i) => {
+  const mode = chargeShapeFor();
+  const result = charges.map((line, i) => {
     if (!isObj(line)) throw new Error(`charges[${i}] must be a JSON object.`);
     const hasOld = has(line, OLD_SHAPE.id) || has(line, OLD_SHAPE.amount);
     const hasNew = has(line, NEW_SHAPE.id) || has(line, NEW_SHAPE.amount);
@@ -113,12 +126,20 @@ export function normalizeChargeLines(charges: Rec[]): Rec[] {
       throw new Error(`charges[${i}] amount (${src.amount}) must be a positive number; got ${shown}.`);
     }
     const copy: Rec = { ...line };
+    if (mode.kind === 'as-written') return copy;
     delete copy[src.id];
     delete copy[src.amount];
-    copy[out.id] = id;
-    copy[out.amount] = amount;
+    copy[mode.out.id] = id;
+    copy[mode.out.amount] = amount;
     return copy;
   });
+  if (mode.kind === 'as-written') {
+    output.warn(
+      `--zuora-version ${mode.version}: charge field names for this version are not verified; sending your charge ` +
+      'lines as written (verified: no header → chargeId+memoItemAmount; 330.0 → productRatePlanChargeId+amount)'
+    );
+  }
+  return result;
 }
 
 /** Throws if `taxItems` / `taxAutoCalculation` (exact, case-sensitive keys) appear ANYWHERE in

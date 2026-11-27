@@ -11,7 +11,7 @@ const mockDelete = vi.hoisted(() => vi.fn());
 const mockQuery = vi.hoisted(() => vi.fn());
 const mockAtLeast = vi.hoisted(() => vi.fn(() => false));
 type Spy = { mock: { calls: unknown[][] }; mockRestore: () => void };
-vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiPut: mockPut, apiDelete: mockDelete, apiQuery: mockQuery, setDebug: vi.fn(), setZuoraVersion: vi.fn(), zuoraVersionAtLeast: mockAtLeast, setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
+vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiPost: mockPost, apiPut: mockPut, apiDelete: mockDelete, apiQuery: mockQuery, setDebug: vi.fn(), setZuoraVersion: vi.fn(), zuoraVersionAtLeast: mockAtLeast, getZuoraVersion: vi.fn(() => ((mockAtLeast as (n: number) => boolean)(330) ? '330.0' : undefined)), setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
 
 const mockResolve = vi.hoisted(() => vi.fn());
 vi.mock('../../helpers/dependency-graph.js', () => ({

@@ -1,11 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockAtLeast = vi.hoisted(() => vi.fn());
+const mockVersion = vi.hoisted(() => vi.fn());
+const mockWarn = vi.hoisted(() => vi.fn());
 vi.mock('../../api/client.js', () => ({
   apiGet: vi.fn(), apiPost: vi.fn(), apiPut: vi.fn(), apiDelete: vi.fn(), apiQuery: vi.fn(),
   setDebug: vi.fn(), setZuoraVersion: vi.fn(), setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000,
-  zuoraVersionAtLeast: mockAtLeast,
+  zuoraVersionAtLeast: mockAtLeast, getZuoraVersion: mockVersion,
 }));
+vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: mockWarn } }));
 vi.mock('../../auth/config.js', () => ({ getActiveEnv: () => ({ isProduction: false, name: 'sandbox' }) }));
 
 import {
@@ -35,13 +38,16 @@ const PRPC = '8a3684e48a649c0e018a696c084f1e09';
 beforeEach(() => {
   vi.clearAllMocks();
   mockAtLeast.mockReturnValue(false);
+  mockVersion.mockReturnValue(undefined);
 });
 
 describe('normalizeChargeLines', () => {
   it('default version: new shape (productRatePlanChargeId+amount) is emitted as chargeId+memoItemAmount', () => {
     const out = normalizeChargeLines([{ productRatePlanChargeId: PRPC, amount: 86.67, serviceStartDate: '2026-11-30' }]);
     expect(out).toEqual([{ chargeId: PRPC, memoItemAmount: 86.67, serviceStartDate: '2026-11-30' }]);
-    expect(mockAtLeast).toHaveBeenCalledWith(330);
+    // "No header" is decided by the active version being unset (task 13 F3), not by the >= 330 test.
+    expect(mockVersion).toHaveBeenCalled();
+    expect(mockWarn).not.toHaveBeenCalled();
   });
 
   it('default version: old shape passes through unchanged', () => {
@@ -51,14 +57,43 @@ describe('normalizeChargeLines', () => {
 
   it('330.0: old shape (chargeId+memoItemAmount) is emitted as productRatePlanChargeId+amount', () => {
     mockAtLeast.mockReturnValue(true);
+    mockVersion.mockReturnValue('330.0');
     const out = normalizeChargeLines([{ chargeId: PRPC, memoItemAmount: 86.67, comment: 'x' }]);
     expect(out).toEqual([{ productRatePlanChargeId: PRPC, amount: 86.67, comment: 'x' }]);
   });
 
   it('330.0: new shape passes through unchanged', () => {
     mockAtLeast.mockReturnValue(true);
+    mockVersion.mockReturnValue('330.0');
     const out = normalizeChargeLines([{ productRatePlanChargeId: PRPC, amount: 5 }]);
     expect(out).toEqual([{ productRatePlanChargeId: PRPC, amount: 5 }]);
+  });
+
+  it('unverified version (set, < 330): lines are sent exactly as written, one warning (task 13 F3)', () => {
+    mockVersion.mockReturnValue('257.0');
+    const lines = [{ chargeId: PRPC, memoItemAmount: 1, x: 1 }, { productRatePlanChargeId: PRPC, amount: 2 }];
+    expect(normalizeChargeLines(lines)).toEqual(lines);
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    expect(mockWarn).toHaveBeenCalledWith(
+      '--zuora-version 257.0: charge field names for this version are not verified; sending your charge lines as written ' +
+      '(verified: no header → chargeId+memoItemAmount; 330.0 → productRatePlanChargeId+amount)'
+    );
+  });
+
+  it('unverified version still validates (mixed shape, missing id, bad amount) and does not warn on refusal', () => {
+    mockVersion.mockReturnValue('329.0');
+    expect(() => normalizeChargeLines([{ chargeId: PRPC, amount: 1 }])).toThrow(/charges\[0\] mixes/);
+    expect(() => normalizeChargeLines([{ amount: 1 }])).toThrow(/charges\[0\] has no charge identifier/);
+    expect(() => normalizeChargeLines([{ chargeId: PRPC, memoItemAmount: 0 }])).toThrow(/charges\[0\] amount/);
+    expect(mockWarn).not.toHaveBeenCalled();
+  });
+
+  it('verified modes (unset / 330) never warn', () => {
+    normalizeChargeLines([{ chargeId: PRPC, memoItemAmount: 1 }]);
+    mockAtLeast.mockReturnValue(true);
+    mockVersion.mockReturnValue('330.0');
+    normalizeChargeLines([{ chargeId: PRPC, memoItemAmount: 1 }]);
+    expect(mockWarn).not.toHaveBeenCalled();
   });
 
   it('never mutates the input lines', () => {
@@ -287,6 +322,7 @@ describe('buildStandaloneBody', () => {
 
   it('normalises charge lines for 330.0', () => {
     mockAtLeast.mockReturnValue(true);
+    mockVersion.mockReturnValue('330.0');
     const out = buildStandaloneBody('debit-memo', TICKET_PROD_05, { account: '8a3681c984ae21d60184bf7c78b1326f' });
     expect(out['charges']).toEqual([{ serviceStartDate: '2026-11-30', serviceEndDate: '2026-11-30', productRatePlanChargeId: PRPC, amount: 86.67 }]);
   });

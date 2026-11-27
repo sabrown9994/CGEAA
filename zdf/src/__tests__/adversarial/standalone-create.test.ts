@@ -310,15 +310,17 @@ describe('ADVERSARIAL standalone create — charge shape vs --zuora-version (rea
     [['--zuora-version', '330.0'], 'new'],
     [['--zuora-version', '330'], 'new'],
     [['--zuora-version', '331.5'], 'new'],
-    [['--zuora-version', '329.0'], 'old'],
-    [['--zuora-version', 'abc'], 'old'],
+    // Live intQA (task 13 F3): versions other than unset / >= 330 are unverified → sent as written.
+    [['--zuora-version', '329.0'], 'as-written'],
+    [['--zuora-version', 'abc'], 'as-written'],
   ])('%j → %s shape, other line keys untouched', async (flags, shape) => {
     routeOk('debit-memo');
     const code = await run(...(flags as string[]), 'create', 'debit-memo', 'adv', '--account', ACCT, '-f', bodyFile({ accountId: ACCT, charges: [line] }));
     expect(code).toBe(0);
     const c = (mockApiPost.mock.calls[0][1] as { charges: Record<string, unknown>[] }).charges[0];
-    if (shape === 'new') expect(c).toEqual({ productRatePlanChargeId: 'prpc-1', amount: 86.67, description: 'keep me' });
+    if (shape === 'new' || shape === 'as-written') expect(c).toEqual({ productRatePlanChargeId: 'prpc-1', amount: 86.67, description: 'keep me' });
     else expect(c).toEqual({ chargeId: 'prpc-1', memoItemAmount: 86.67, description: 'keep me' });
+    expect(/charge field names for this version are not verified/.test(warnText())).toBe(shape === 'as-written');
   });
 
   it('old-shape input is mapped to the new shape under 330.0 (both directions)', async () => {
