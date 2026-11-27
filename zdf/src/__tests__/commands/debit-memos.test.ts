@@ -394,20 +394,22 @@ describe('zdf list debit-memos', () => {
     expect(logs.join('\n')).toContain('M-2');
   });
 
-  it('filters client-side by --status and --source-id (BR number resolved to id)', async () => {
-    mockGet.mockImplementation(async (url: string) => {
-      if (url === '/v1/bill-runs/BR-0001') return { id: BR };
-      return { debitMemos: [
-        { number: 'KEEP', status: 'Posted', sourceId: BR },
-        { number: 'WRONGSRC', status: 'Posted', sourceId: 'x' },
-        { number: 'WRONGSTATUS', status: 'Draft', sourceId: BR },
-      ] };
-    });
-    await run('--account', ACC, '--source-id', 'BR-0001', '--status', 'Posted');
+  it('filters client-side by --status (case-insensitive)', async () => {
+    mockGet.mockResolvedValue({ debitmemos: [
+      { number: 'KEEP', status: 'Posted' },
+      { number: 'WRONGSTATUS', status: 'Draft' },
+    ] });
+    await run('--account', ACC, '--status', 'posted');
     const out = logs.join('\n');
     expect(out).toContain('KEEP');
-    expect(out).not.toContain('WRONGSRC');
     expect(out).not.toContain('WRONGSTATUS');
+  });
+
+  it.each(['BR-0001', BR])('--source-id %s is refused before any request (debit memos have no bill-run link, task 13 F1)', async (sid) => {
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    await expect(run('--account', ACC, '--source-id', sid)).rejects.toThrow('exit');
+    expect(mockGet).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
   });
 
   it('rejects a malformed --date before any request', async () => {

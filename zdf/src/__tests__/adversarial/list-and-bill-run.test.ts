@@ -117,18 +117,21 @@ describe('ADVERSARIAL list credit-memos | debit-memos', () => {
     expect(texts()).toMatch(/stopped after 50 memos/);
   });
 
-  it('--source-id resolves a BR number and filters client-side; --status is exact', async () => {
+  it('--source-id uses a BR NUMBER directly (no bill-run GET) and matches it client-side; --status is case-insensitive', async () => {
+    // Live intQA (task 13 F1/F12): memos carry the bill-run NUMBER in sourceId; GET /v1/bill-runs/{number} fails.
     mockApiGet.mockImplementation(async (url: string) => {
-      if (url.startsWith('/v1/bill-runs/')) return { id: 'br-id' };
-      return { creditMemos: [
-        { number: 'A', sourceId: 'br-id', status: 'Posted' },
+      if (url.startsWith('/v1/bill-runs/')) throw new Error(`must not GET ${url}`);
+      return { creditmemos: [
+        { number: 'A', sourceId: 'BR-1', status: 'Posted' },
         { number: 'B', sourceId: 'other', status: 'Posted' },
-        { number: 'C', sourceId: 'br-id', status: 'Draft' },
+        { number: 'C', sourceId: 'BR-1', status: 'Draft' },
+        { number: 'D', sourceId: 'br-id', status: 'Posted' },
       ] };
     });
-    await run('list', 'credit-memos', '--account', ACCT, '--source-id', 'BR-1', '--status', 'Posted');
+    expect(await run('list', 'credit-memos', '--account', ACCT, '--source-id', 'BR-1', '--status', 'posted')).toBe(0);
     const rows = tableRows().slice(1);
     expect(rows.map((r) => r.split('\t')[0])).toEqual(['A']);
+    expect(mockApiGet.mock.calls.some((c) => String(c[0]).startsWith('/v1/bill-runs/'))).toBe(false);
   });
 
   it('account number is URL-encoded when resolved', async () => {

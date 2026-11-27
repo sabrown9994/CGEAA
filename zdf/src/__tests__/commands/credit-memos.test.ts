@@ -392,20 +392,36 @@ describe('zdf list credit-memos', () => {
     expect(logs.join('\n')).toContain('M-2');
   });
 
-  it('filters client-side by --status and --source-id (BR number resolved to id)', async () => {
+  it('filters by --status (case-insensitive) and --source-id: a BR number is matched as-is (no bill-run GET)', async () => {
+    // Live intQA (task 13 F1): memos store the bill-run NUMBER in sourceId; GET /v1/bill-runs/{number} fails.
     mockGet.mockImplementation(async (url: string) => {
-      if (url === '/v1/bill-runs/BR-0001') return { id: BR };
-      return { creditMemos: [
-        { number: 'KEEP', status: 'Posted', sourceId: BR },
-        { number: 'WRONGSRC', status: 'Posted', sourceId: 'x' },
-        { number: 'WRONGSTATUS', status: 'Draft', sourceId: BR },
+      if (url.startsWith('/v1/bill-runs/')) throw new Error(`must not GET ${url}`);
+      return { creditmemos: [
+        { number: 'KEEP', status: 'Posted', sourceId: 'BR-0001' },
+        { number: 'WRONGSRC', status: 'Posted', sourceId: BR },
+        { number: 'WRONGSTATUS', status: 'Draft', sourceId: 'BR-0001' },
       ] };
     });
-    await run('--account', ACC, '--source-id', 'BR-0001', '--status', 'Posted');
+    await run('--account', ACC, '--source-id', 'BR-0001', '--status', 'POSTED');
     const out = logs.join('\n');
     expect(out).toContain('KEEP');
     expect(out).not.toContain('WRONGSRC');
     expect(out).not.toContain('WRONGSTATUS');
+    expect(mockGet).toHaveBeenCalledWith(expect.stringContaining('sourceId=BR-0001'));
+  });
+
+  it('a 32-hex --source-id is resolved to its billRunNumber, which is what is matched', async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === `/v1/bill-runs/${BR}`) return { success: true, id: BR, billRunNumber: 'BR-0001' };
+      return { creditmemos: [
+        { number: 'KEEP', status: 'Posted', sourceId: 'BR-0001' },
+        { number: 'BYID', status: 'Posted', sourceId: BR },
+      ] };
+    });
+    await run('--account', ACC, '--source-id', BR);
+    const out = logs.join('\n');
+    expect(out).toContain('KEEP');
+    expect(out).not.toContain('BYID');
   });
 
   it('rejects a malformed --date before any request', async () => {

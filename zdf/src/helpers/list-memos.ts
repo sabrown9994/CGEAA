@@ -20,8 +20,8 @@ interface MemoKind {
 }
 
 const KINDS: Record<'credit' | 'debit', MemoKind> = {
-  credit: { kind: 'credit', listKey: 'creditMemos', dateParam: 'creditMemoDate', numberField: 'number', lastColumn: { header: 'unapplied', field: 'unappliedAmount' } },
-  debit: { kind: 'debit', listKey: 'debitMemos', dateParam: 'debitMemoDate', numberField: 'number', lastColumn: { header: 'balance', field: 'balance' } },
+  credit: { kind: 'credit', listKey: 'creditmemos', dateParam: 'creditMemoDate', numberField: 'number', lastColumn: { header: 'unapplied', field: 'unappliedAmount' } },
+  debit: { kind: 'debit', listKey: 'debitmemos', dateParam: 'debitMemoDate', numberField: 'number', lastColumn: { header: 'balance', field: 'balance' } },
 };
 
 interface Opts { account?: string; date?: string; sourceId?: string; status?: string }
@@ -34,22 +34,38 @@ async function resolveAccountId(key: string): Promise<string> {
   return id;
 }
 
-async function resolveBillRunId(key: string): Promise<string> {
-  if (HEX32.test(key)) return key;
-  const res = await apiGet<{ id?: string }>(`/v1/bill-runs/${encodeURIComponent(key)}`);
-  if (!res?.id) throw new Error(`Could not resolve bill run "${key}" to an id.`);
-  return res.id;
+/**
+ * The bill-run NUMBER to match memos against. Live intQA (task 13): memos store the bill-run
+ * NUMBER (e.g. `BR-00005236`) in `sourceId`, and `GET /v1/bill-runs/{number}` fails (50000040) while
+ * `GET /v1/bill-runs/{id}` works. So a value that is not 32-hex IS the number (no lookup); a 32-hex
+ * id is resolved to its `billRunNumber`.
+ */
+async function resolveBillRunNumber(key: string): Promise<string> {
+  if (!HEX32.test(key)) return key;
+  const res = await apiGet<{ success?: boolean; billRunNumber?: unknown }>(`/v1/bill-runs/${encodeURIComponent(key)}`);
+  const num = res?.success === false ? undefined : res?.billRunNumber;
+  if (typeof num !== 'string' || !num) {
+    throw new Error(`Could not resolve bill run "${key}" to a bill-run number (GET /v1/bill-runs/${key} returned none).`);
+  }
+  return num;
 }
+
+/** Debit memos carry no `sourceId`/bill-run link on this tenant (verified live, task 13), and the
+ * list endpoint rejects `?sourceId=` (50000020) — so a bill-run filter can never be correct. */
+export const DEBIT_SOURCE_ID_UNSUPPORTED =
+  'Zuora does not link debit memos to bill runs on this tenant; filter with --account and --date instead.';
 
 const cell = (v: unknown): string => (v === undefined || v === null ? '-' : String(v));
 
 async function listMemos(k: MemoKind, opts: Opts): Promise<void> {
+  if (k.kind === 'debit' && opts.sourceId !== undefined) throw new Error(DEBIT_SOURCE_ID_UNSUPPORTED);
   if (!opts.account) throw new Error(`list ${k.kind}-memos requires --account <account number or id>.`);
   if (opts.date !== undefined && !DATE.test(opts.date)) {
     throw new Error(`Invalid --date "${opts.date}": expected yyyy-mm-dd.`);
   }
   const accountId = await resolveAccountId(opts.account);
-  const sourceId = opts.sourceId ? await resolveBillRunId(opts.sourceId) : undefined;
+  const sourceId = opts.sourceId ? await resolveBillRunNumber(opts.sourceId) : undefined;
+  const wantStatus = opts.status?.toLowerCase();
 
   const max = getMaxItems();
   const memos: Rec[] = [];
@@ -58,19 +74,22 @@ async function listMemos(k: MemoKind, opts: Opts): Promise<void> {
   let url: string | undefined =
     `/v1/${k.kind}-memos?accountId=${encodeURIComponent(accountId)}` +
     (opts.date ? `&${k.dateParam}=${encodeURIComponent(opts.date)}` : '') +
+    // Credit memos: `sourceId=<bill-run number>` is honoured server-side (verified live); the
+    // client-side positive match below stays as the source of truth.
+    (sourceId ? `&sourceId=${encodeURIComponent(sourceId)}` : '') +
     '&pageSize=40';
   const seen = new Set<string>();
   while (url) {
     seen.add(url);
     const res: Rec = await apiGet<Rec>(url);
-    // Zuora's list key casing is not uniform (e.g. `debitmemos`); match case-insensitively.
-    // Task 13 verifies the real casing live.
+    // Live list keys are lowercase (`creditmemos` / `debitmemos`); matched case-insensitively.
+    // A `success:false` envelope throws (listByKey) instead of reading as an empty page.
     const page = listByKey(res, k.listKey, url);
     for (const m of page) {
       if (scanned >= max) { truncated = true; break; }
       scanned += 1;
       if (sourceId && m['sourceId'] !== sourceId) continue;
-      if (opts.status && m['status'] !== opts.status) continue;
+      if (wantStatus !== undefined && String(m['status'] ?? '').toLowerCase() !== wantStatus) continue;
       memos.push(m);
     }
     if (truncated) break;
@@ -107,7 +126,9 @@ export function registerListMemos(program: Command, kind: 'credit' | 'debit'): v
     .description(`List ${kind} memos for an account (read-only; does not write local files)`)
     .option('--account <key>', 'account number or id (required)')
     .option('--date <yyyy-mm-dd>', `only memos with ${k.dateParam} on this date`)
-    .option('--source-id <id>', 'only memos created from this bill run (number or id)')
-    .option('--status <status>', 'only memos with this status')
+    .option('--source-id <billRun>', kind === 'credit'
+      ? 'only memos created by this bill run (bill-run number, e.g. BR-00005236, or its 32-hex id)'
+      : 'not supported: Zuora does not link debit memos to bill runs on this tenant')
+    .option('--status <status>', 'only memos with this status (case-insensitive)')
     .action((opts: Opts) => runCommand(program, async () => { await listMemos(k, opts); })());
 }
