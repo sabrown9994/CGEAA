@@ -240,7 +240,7 @@ install_zdf_globally() {
     log_info "Copying zdf/ to /usr/local/share/cgeaa/..."
     # Remove any prior copy first so stale files (e.g. old dist/) do not linger.
     sudo rm -rf /usr/local/share/cgeaa/zdf
-    sudo cp -r "$zdf_src" /usr/local/share/cgeaa/
+    sudo cp -R "$zdf_src" /usr/local/share/cgeaa/
 
     log_success "ZDF installed globally."
 }
@@ -254,7 +254,7 @@ install_ndf_globally() {
     fi
     log_info "Installing NDF to /usr/local/share/cgeaa/ndf..."
     sudo rm -rf /usr/local/share/cgeaa/ndf
-    sudo cp -r "$ndf_source" /usr/local/share/cgeaa/
+    sudo cp -R "$ndf_source" /usr/local/share/cgeaa/
     log_success "NDF built and installed globally."
 }
 
@@ -268,7 +268,7 @@ perform_global_install() {
 
     # 2. Copy library files
     log_info "Copying cgeaa-lib contents..."
-    sudo cp -r "${SCRIPT_DIR}/cgeaa-lib" /usr/local/share/cgeaa/
+    sudo cp -R "${SCRIPT_DIR}/cgeaa-lib" /usr/local/share/cgeaa/
 
     # 2b. Build and copy the Zuora Development Framework (soft dependency)
     install_zdf_globally

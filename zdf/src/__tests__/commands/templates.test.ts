@@ -5,7 +5,7 @@ const mockWriteAs = vi.hoisted(() => vi.fn((_r: string, name: string, _body?: un
 vi.mock('../../helpers/file-io.js', () => ({ writeResourceFileAs: mockWriteAs }));
 vi.mock('../../auth/config.js', () => ({ getActiveEnv: () => ({ isProduction: false, name: 'sandbox' }) }));
 vi.mock('../../helpers/production-guard.js', () => ({ confirmProduction: vi.fn().mockResolvedValue(undefined) }));
-vi.mock('../../api/client.js', () => ({ setDebug: vi.fn(), setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
+vi.mock('../../api/client.js', () => ({ setDebug: vi.fn(), setZuoraVersion: vi.fn(), setMaxRows: vi.fn(), APIQUERY_MAX_ROWS: 5000 }));
 vi.mock('../../helpers/dependency-graph.js', () => ({
   setNoDependency: vi.fn(), getLastPulledPath: vi.fn(() => null), setMaxTraversalNodes: vi.fn(),
   setMaxItems: vi.fn(), MAX_TRAVERSAL_NODES: 500, FETCH_ALL_ITEMS_MAX: 5000,

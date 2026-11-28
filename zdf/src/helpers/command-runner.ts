@@ -1,9 +1,10 @@
 import { Command } from 'commander';
 import { getActiveEnv } from '../auth/config.js';
 import { confirmProduction } from './production-guard.js';
-import { decideProductionPolicy, getInvokedCommand } from './command-policy.js';
+import { decideProductionPolicy, getInvokedCommand, isWriteInvocation } from './command-policy.js';
 import { output } from './output.js';
-import { setDebug, setMaxRows, APIQUERY_MAX_ROWS } from '../api/client.js';
+import { describeErrorForDebug } from './redact.js';
+import { setDebug, setZuoraVersion, setMaxRows, APIQUERY_MAX_ROWS } from '../api/client.js';
 import {
   setNoDependency,
   setMaxTraversalNodes,
@@ -11,6 +12,7 @@ import {
   MAX_TRAVERSAL_NODES,
   FETCH_ALL_ITEMS_MAX,
 } from './dependency-graph.js';
+import { setOutputDirOverride, setForceOverwrite } from './snapshot-options.js';
 import type { ZuoraErrorResponse } from '../types.js';
 
 export function runCommand(program: Command, fn: () => Promise<void>): () => Promise<void> {
@@ -20,7 +22,16 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
     const noDep = opts.dependency === false;
     const noCaps = opts.caps === false || opts.unbounded === true;
     setDebug(!!debug);
+    // Unconditional (undefined when absent) so a prior invocation's version never leaks.
+    setZuoraVersion(opts.zuoraVersion as string | undefined);
     setNoDependency(noDep);
+    // Unconditional for the same leak-prevention reason. Imported from snapshot-options.ts (also
+    // re-exported by file-io.ts / dependency-graph.ts) so command tests that factory-mock those
+    // modules don't need new mock entries.
+    const outputDirOpt = opts.outputDir as string | undefined;
+    const blankOutputDir = outputDirOpt !== undefined && !outputDirOpt.trim();
+    setOutputDirOverride(blankOutputDir ? undefined : outputDirOpt);
+    setForceOverwrite(opts.force === true);
 
     if (noCaps) {
       output.warn(
@@ -44,6 +55,7 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
     }
 
     try {
+      if (blankOutputDir) throw new Error('--output-dir must not be blank.');
       const env = getActiveEnv();
       const invoked = getInvokedCommand();
       const assumeYes = opts.yes === true || process.env.ZDF_ASSUME_YES === 'true';
@@ -57,6 +69,9 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
           allowProdFinancial,
         });
         if (decision.action === 'block') throw new Error(decision.reason);
+        if (isWriteInvocation(invoked.verb, invoked.resource)) {
+          output.info(`Active environment: ${env.name}`);
+        }
         if (decision.action === 'confirm') await confirmProduction(env.name, { assumeYes });
       } else if (env.isProduction) {
         // No {verb, resource} context was recorded (e.g. an in-process caller invoked
@@ -83,7 +98,9 @@ export function runCommand(program: Command, fn: () => Promise<void>): () => Pro
         }
       } else {
         output.error(e instanceof Error ? e.message : String(e));
-        if (debug) console.error(e);
+        // Never dump the raw thrown value: an AxiosError (e.g. from the OAuth token request)
+        // carries the Authorization header / client secret, which util.inspect would print.
+        if (debug) console.error('[zdf:debug]', describeErrorForDebug(e));
       }
       process.exit(1);
     }

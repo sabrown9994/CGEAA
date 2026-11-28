@@ -3,9 +3,11 @@ import { Command } from 'commander';
 
 const mockSetDebug = vi.hoisted(() => vi.fn());
 const mockSetMaxRows = vi.hoisted(() => vi.fn());
+const mockSetZuoraVersion = vi.hoisted(() => vi.fn());
 vi.mock('../../api/client.js', () => ({
   setDebug: mockSetDebug,
   setMaxRows: mockSetMaxRows,
+  setZuoraVersion: mockSetZuoraVersion,
   APIQUERY_MAX_ROWS: 5000,
 }));
 
@@ -27,10 +29,11 @@ const mockGetActiveEnv = vi.hoisted(() => vi.fn(() => ({ isProduction: false, na
 vi.mock('../../auth/config.js', () => ({ getActiveEnv: mockGetActiveEnv }));
 
 const mockWarn = vi.hoisted(() => vi.fn());
-vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: mockWarn } }));
+const mockInfo = vi.hoisted(() => vi.fn());
+vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: mockInfo, error: vi.fn(), warn: mockWarn } }));
 
 import { runCommand } from '../../helpers/command-runner.js';
-import { resetInvokedCommand } from '../../helpers/command-policy.js';
+import { resetInvokedCommand, setInvokedCommand } from '../../helpers/command-policy.js';
 
 function makeProgram(): Command {
   const p = new Command();
@@ -41,6 +44,7 @@ function makeProgram(): Command {
     .option('--max-items <n>')
     .option('--no-caps')
     .option('--unbounded')
+    .option('--zuora-version <v>')
     .option('-y, --yes');
   p.command('run').action(() => runCommand(p, async () => {})());
   return p;
@@ -116,5 +120,62 @@ describe('runCommand fail-safe when no command context is recorded (getInvokedCo
     mockGetActiveEnv.mockReturnValue({ isProduction: false, name: 'sandbox' });
     await makeProgram().parseAsync(['node', 'zdf', 'run']);
     expect(mockConfirmProduction).not.toHaveBeenCalled();
+  });
+});
+
+describe('runCommand zuora-version wiring', () => {
+  it('runCommand applies --zuora-version from program opts and resets it to undefined when absent', async () => {
+    await makeProgram().parseAsync(['node', 'zdf', '--zuora-version', '330.0', 'run']);
+    expect(mockSetZuoraVersion).toHaveBeenLastCalledWith('330.0');
+    await makeProgram().parseAsync(['node', 'zdf', 'run']);
+    expect(mockSetZuoraVersion).toHaveBeenLastCalledWith(undefined);
+  });
+});
+
+describe('runCommand active environment announcement (AC-9)', () => {
+  it('prints Active environment before a write verb', async () => {
+    mockGetActiveEnv.mockReturnValue({ isProduction: false, name: 'intQA' });
+    setInvokedCommand('post', 'debit-memo');
+    await makeProgram().parseAsync(['node', 'zdf', 'run']);
+    expect(mockInfo).toHaveBeenCalledWith('Active environment: intQA');
+  });
+
+  it('does not print it for pull/list', async () => {
+    for (const verb of ['pull', 'list']) {
+      setInvokedCommand(verb, 'account');
+      await makeProgram().parseAsync(['node', 'zdf', 'run']);
+    }
+    expect(mockInfo).not.toHaveBeenCalledWith(expect.stringContaining('Active environment'));
+  });
+});
+
+describe('runCommand --debug error dump is sanitized (fix wave D2)', () => {
+  it('prints a sanitized description, never the raw AxiosError (Authorization header / client secret)', async () => {
+    const p = new Command();
+    p.option('--debug');
+    p.command('boom').action(() => runCommand(p, async () => {
+      throw Object.assign(new Error('Request failed with status code 401'), {
+        isAxiosError: true,
+        code: 'ERR_BAD_REQUEST',
+        response: { status: 401, data: {} },
+        config: {
+          method: 'post',
+          url: 'https://rest.test.zuora.com/oauth/token',
+          headers: { Authorization: 'Bearer RAW-BEARER' },
+          data: 'grant_type=client_credentials&client_id=cid&client_secret=RAW-SECRET',
+        },
+        request: { _header: 'POST /oauth/token\r\nAuthorization: Bearer RAW-BEARER' },
+      });
+    })());
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((c?: number) => { throw new Error(`exit ${c}`); }) as never);
+    await p.parseAsync(['node', 'zdf', '--debug', 'boom']).catch(() => undefined);
+    const out = errSpy.mock.calls.map((c) => c.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')).join('\n');
+    errSpy.mockRestore();
+    exitSpy.mockRestore();
+    expect(out).toContain('[zdf:debug]');
+    expect(out).toContain('status=401');
+    expect(out).toContain('request=POST https://rest.test.zuora.com/oauth/token');
+    expect(out).not.toMatch(/RAW-BEARER|RAW-SECRET|_header/);
   });
 });

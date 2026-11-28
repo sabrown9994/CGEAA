@@ -31,7 +31,7 @@ vi.mock('../../api/client.js', () => ({
   apiPut: mockApiPut,
   apiDelete: mockApiDelete,
   apiQuery: mockApiQuery,
-  setDebug: vi.fn(),
+  setDebug: vi.fn(), setZuoraVersion: vi.fn(),
   setMaxRows: vi.fn(),
   APIQUERY_MAX_ROWS: 5000,
 }));

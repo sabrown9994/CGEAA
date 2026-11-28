@@ -24,13 +24,13 @@ vi.mock('../../auth/token.js', () => ({ ensureToken: mockEnsureToken }));
 const mockWarn = vi.hoisted(() => vi.fn());
 vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: mockWarn } }));
 
-import { apiGet, apiPost, apiPut, apiPatch, apiDelete, apiQuery, APIQUERY_MAX_ROWS, setMaxRows, extractZuoraErrors } from '../../api/client.js';
+import { setDebug, apiGet, apiPost, apiPut, apiPatch, apiDelete, apiQuery, APIQUERY_MAX_ROWS, setMaxRows, extractZuoraErrors, setZuoraVersion, getZuoraVersion, zuoraVersionAtLeast } from '../../api/client.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
   mockEnsureToken.mockImplementation(async () => 'tok');
 });
-afterEach(() => { setMaxRows(APIQUERY_MAX_ROWS); });
+afterEach(() => { setMaxRows(APIQUERY_MAX_ROWS); setZuoraVersion(undefined); delete process.env.ZDF_ZUORA_VERSION; });
 
 describe('apiGet', () => {
   it('calls GET with correct path and auth header', async () => {
@@ -365,5 +365,141 @@ describe('handleAxiosError message selection via request()', () => {
     expect(rejection.message).toMatch(/HTTP 500:/);
     expect(rejection.message.length).toBeLessThan(600); // snippet + "HTTP 500: " + "..."
     expect(rejection.message).toMatch(/\.\.\.$/); // ends with ellipsis
+  });
+});
+
+describe('zuora-version header', () => {
+  it('sends no zuora-version header when unset (headers exactly Authorization+Content-Type)', async () => {
+    mockRequest.mockResolvedValue({ data: {} });
+    await apiGet('/v1/x');
+    expect(mockRequest.mock.calls[0][0].headers).toEqual({
+      Authorization: 'Bearer tok',
+      'Content-Type': 'application/json',
+    });
+  });
+
+  it('sends zuora-version from setZuoraVersion', async () => {
+    mockRequest.mockResolvedValue({ data: {} });
+    setZuoraVersion('330.0');
+    await apiGet('/v1/x');
+    expect(mockRequest.mock.calls[0][0].headers['zuora-version']).toBe('330.0');
+  });
+
+  it('falls back to ZDF_ZUORA_VERSION env', async () => {
+    mockRequest.mockResolvedValue({ data: {} });
+    process.env.ZDF_ZUORA_VERSION = '315.0';
+    await apiGet('/v1/x');
+    expect(mockRequest.mock.calls[0][0].headers['zuora-version']).toBe('315.0');
+  });
+
+  it('override beats env', async () => {
+    process.env.ZDF_ZUORA_VERSION = '315.0';
+    setZuoraVersion('330.0');
+    expect(getZuoraVersion()).toBe('330.0');
+  });
+
+  it('empty env string is treated as unset', () => {
+    process.env.ZDF_ZUORA_VERSION = '';
+    expect(getZuoraVersion()).toBeUndefined();
+  });
+
+  it('zuoraVersionAtLeast(330) true for "330.0", false for "300.0" and unset', () => {
+    expect(zuoraVersionAtLeast(330)).toBe(false);
+    setZuoraVersion('330.0');
+    expect(zuoraVersionAtLeast(330)).toBe(true);
+    setZuoraVersion('300.0');
+    expect(zuoraVersionAtLeast(330)).toBe(false);
+  });
+});
+
+describe('debug logging redaction', () => {
+  afterEach(() => setDebug(false));
+  it('never prints presigned dataFile URLs in debug output', async () => {
+    const signed = 'https://s3.example/r?X-Amz-Signature=SIG&X-Amz-Security-Token=TOK';
+    mockRequest.mockResolvedValue({ status: 200, data: { data: { dataFile: signed, note: signed } } });
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    setDebug(true);
+    const res = await apiGet<{ data: { dataFile: string } }>('/query/jobs/j1');
+    expect(res.data.dataFile).toBe(signed); // caller still gets the real value
+    const out = spy.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(out).toContain('response body');
+    expect(out).not.toMatch(/X-Amz-/i);
+    spy.mockRestore();
+  });
+});
+
+describe('error redaction (fix wave D2/D3)', () => {
+  it('a transport error (no response) is rethrown as a fresh Error carrying no headers / request', async () => {
+    mockRequest.mockRejectedValue(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), {
+      isAxiosError: true,
+      code: 'ECONNREFUSED',
+      config: { url: '/v1/accounts/1', headers: { Authorization: 'Bearer tok' } },
+      request: { _header: 'Authorization: Bearer tok' },
+    }));
+    const e = (await apiGet('/v1/accounts/1?x=1').catch((x: unknown) => x)) as Error & { code?: string; config?: unknown; request?: unknown };
+    expect(e).toBeInstanceOf(Error);
+    expect(e.message).toBe('connect ECONNREFUSED 127.0.0.1:443');
+    expect(e.code).toBe('ECONNREFUSED');
+    expect(e.config).toEqual({ method: 'GET', url: '/v1/accounts/1' });
+    expect(e.request).toBeUndefined();
+    expect(JSON.stringify(e.config)).not.toContain('tok');
+  });
+
+  it('a non-axios thrown value is rethrown unchanged', async () => {
+    const boom = new Error('boom');
+    mockRequest.mockRejectedValue(boom);
+    await expect(apiGet('/v1/accounts/1')).rejects.toBe(boom);
+  });
+
+  it('the bare-HTTP-status body snippet is redacted (presigned values and bearer tokens), object and string bodies', async () => {
+    const signed = 'https://s3.example/r?X-Amz-Signature=SIG&X-Amz-Security-Token=TOK';
+    mockRequest.mockRejectedValueOnce({ response: { status: 502, data: { data: { dataFile: signed }, echo: 'Authorization: Bearer LEAKED' } } });
+    const e1 = (await apiGet('/query/jobs/j1').catch((x: unknown) => x)) as { message: string };
+    expect(e1.message).toMatch(/^HTTP 502: /);
+    expect(e1.message).not.toMatch(/X-Amz-|SIG|TOK|LEAKED/);
+    mockRequest.mockRejectedValueOnce({ response: { status: 503, data: `gateway echo ${signed} Bearer LEAKED` } });
+    const e2 = (await apiGet('/query/jobs/j1').catch((x: unknown) => x)) as { message: string };
+    expect(e2.message).toMatch(/^HTTP 503: /);
+    expect(e2.message).not.toMatch(/X-Amz-|SIG|TOK|LEAKED/);
+  });
+});
+
+describe('--debug logs and error messages are scrubbed (fix wave round 1, D2)', () => {
+  const SECRET = 'abc123SECRET';
+  let spy: { mock: { calls: unknown[][] }; mockRestore: () => void };
+  beforeEach(() => { spy = vi.spyOn(console, 'error').mockImplementation(() => {}); setDebug(true); });
+  afterEach(() => { setDebug(false); spy.mockRestore(); });
+  const dbg = () => spy.mock.calls.map((c) => c.map(String).join(' ')).join('\n');
+
+  it.each([400, 502])('an HTTP %i body echoing Authorization: Bearer leaves no token in debug output or the thrown error', async (status) => {
+    mockRequest.mockRejectedValueOnce({ response: { status, data: { echo: { headers: { Authorization: `Bearer ${SECRET}` } }, requestId: 'REQ-77', hint: 'useful detail' } } });
+    const e = (await apiGet('/v1/accounts/1').catch((x: unknown) => x)) as { message: string };
+    expect(dbg()).toContain('error body');
+    expect(dbg()).not.toContain(SECRET);
+    expect(e.message).not.toContain(SECRET);
+    // a normal error body still logs usefully — its other fields stay visible
+    expect(dbg()).toContain('REQ-77');
+    expect(dbg()).toContain('useful detail');
+    expect(dbg()).toContain('Bearer <redacted>');
+  });
+
+  it('a body message / errors[].message containing a Bearer token is scrubbed in the thrown error', async () => {
+    mockRequest.mockRejectedValueOnce({ response: { status: 403, data: { message: `Invalid header Authorization: Bearer ${SECRET}` } } });
+    const e1 = (await apiGet('/v1/accounts/1').catch((x: unknown) => x)) as { message: string };
+    expect(e1.message).toBe('Invalid header Authorization: Bearer <redacted>');
+    mockRequest.mockRejectedValueOnce({ response: { status: 400, data: { reasons: [{ code: 'E1', message: `bad Bearer ${SECRET}` }, { code: 'E2', message: 'plain' }] } } });
+    const e2 = (await apiGet('/v1/accounts/1').catch((x: unknown) => x)) as { message: string; errors: Array<{ code: string; message: string }> };
+    expect(e2.message).toBe('bad Bearer <redacted>');
+    expect(e2.errors).toEqual([{ code: 'E1', message: 'bad Bearer <redacted>' }, { code: 'E2', message: 'plain' }]);
+    expect(dbg()).not.toContain(SECRET);
+  });
+
+  it('a form-encoded request body with client_secret, and a response body with access_token, never reach debug output', async () => {
+    mockRequest.mockResolvedValueOnce({ status: 200, data: { note: `access_token=${SECRET}&expires_in=3600`, ok: true } });
+    await apiPost('/oauth/token', `grant_type=client_credentials&client_id=cid&client_secret=${SECRET}`);
+    expect(dbg()).toContain('request body');
+    expect(dbg()).toContain('client_id=cid');
+    expect(dbg()).toContain('client_secret=<redacted>');
+    expect(dbg()).not.toContain(SECRET);
   });
 });

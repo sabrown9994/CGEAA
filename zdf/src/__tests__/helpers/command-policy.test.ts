@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   RESOURCE_CLASS,
   classifyVerb,
@@ -6,6 +6,8 @@ import {
   setInvokedCommand,
   getInvokedCommand,
   resetInvokedCommand,
+  READ_ONLY_INVOCATIONS,
+  isWriteInvocation,
 } from '../../helpers/command-policy.js';
 
 beforeEach(() => {
@@ -124,10 +126,20 @@ describe('decideProductionPolicy', () => {
     expect(decision).toEqual({ action: 'confirm' });
   });
 
-  it('confirms create on a utility resource (data-query) in production', () => {
+  it('allows create data-query in production (read-only SELECT submission, AC-7.5)', () => {
     const decision = decideProductionPolicy({
       isProduction: true,
       verb: 'create',
+      resource: 'data-query',
+      allowProdFinancial: false,
+    });
+    expect(decision).toEqual({ action: 'allow' });
+  });
+
+  it('still confirms delete data-query in production (utility write)', () => {
+    const decision = decideProductionPolicy({
+      isProduction: true,
+      verb: 'delete',
       resource: 'data-query',
       allowProdFinancial: false,
     });
@@ -164,5 +176,43 @@ describe('invoked command module state', () => {
     setInvokedCommand('create', 'account');
     resetInvokedCommand();
     expect(getInvokedCommand()).toBeNull();
+  });
+});
+
+describe('new memo write verbs (AC-9)', () => {
+  const verbs = ['post', 'apply', 'unapply'];
+  const resources = ['credit-memo', 'debit-memo'];
+  for (const verb of verbs) {
+    for (const resource of resources) {
+      it(`${verb} ${resource}: production without flag blocks, with flag confirms, non-prod allows`, () => {
+        expect(decideProductionPolicy({ isProduction: true, verb, resource, allowProdFinancial: false }).action).toBe('block');
+        expect(decideProductionPolicy({ isProduction: true, verb, resource, allowProdFinancial: true }).action).toBe('confirm');
+        expect(decideProductionPolicy({ isProduction: false, verb, resource, allowProdFinancial: false }).action).toBe('allow');
+      });
+    }
+  }
+});
+
+describe('READ_ONLY_INVOCATIONS / isWriteInvocation', () => {
+  afterEach(() => {
+    READ_ONLY_INVOCATIONS.delete('create:fake-readonly');
+  });
+
+  it('contains only create:data-query by default', () => {
+    expect([...READ_ONLY_INVOCATIONS]).toEqual(['create:data-query']);
+  });
+
+  it('isWriteInvocation is true for write verbs and false for read verbs', () => {
+    expect(isWriteInvocation('post', 'debit-memo')).toBe(true);
+    expect(isWriteInvocation('pull', 'account')).toBe(false);
+  });
+
+  it('a listed write-verb invocation is not a write and is allowed on production', () => {
+    READ_ONLY_INVOCATIONS.add('create:fake-readonly');
+    expect(isWriteInvocation('create', 'fake-readonly')).toBe(false);
+    expect(
+      decideProductionPolicy({ isProduction: true, verb: 'create', resource: 'fake-readonly', allowProdFinancial: false }).action,
+    ).toBe('allow');
+    expect(isWriteInvocation('create', 'account')).toBe(true);
   });
 });

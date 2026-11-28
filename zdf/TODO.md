@@ -25,18 +25,127 @@ requirement, not a suggestion.
 - One agent's sole job is to verify the changes **starting from the assumption they are
   wrong** and actively trying to break them — not to confirm they work.
 
-**Live intQA testing (read-only):**
+**Live intQA testing:**
 - Verify against the live intQA Zuora sandbox (`rest.test.zuora.com`), which is the active
   environment in `cgeaa zuora auth list` / `~/.zdf/config.json`.
-- **Read-only only**: `pull`, `list`, `auth` (read) subcommands. **Never** run `create`,
-  `push`, or `delete` against intQA.
-- Set `ZDF_OUTPUT_DIR` to a temp directory (e.g. `/tmp/zdf-fix-test`) on every live
+- Reads (`pull`, `list`, `auth`) are always fine. **Writes** (`create`, `push`, `delete`, `post`,
+  `apply`, `unapply`) are allowed against **intQA only**, and **only on records the test run itself
+  created** (e.g. copies of fixtures made for the run) — **never on pre-existing records, and never
+  against StagingUAT or Production**.
+- Clean up what is deletable (Draft memos via `delete`, throwaway accounts). **Posted memos cannot be
+  unposted or deleted** on this tenant, so keep posting to the minimum needed and apply only to
+  documents the run created.
+- Set `ZDF_OUTPUT_DIR` (or `--output-dir`) to a temp directory (e.g. `/tmp/zdf-fix-test`) on every live
   invocation — never write test output into the repo or a shared folder. Clean it up after.
 - Use `--no-dependency` to isolate single-resource tests and avoid large traversals.
 
 **Verification gates (every task):**
 - Ship Vitest tests with every code change (mocks use `vi.hoisted(() => vi.fn())`).
 - `cd zdf && npm run build` succeeds and `cd zdf && npm test` passes before a task is done.
+
+---
+
+## FINT-17214 gap items (zdf-dm-enhancements branch)
+
+Source: `ZDF-GAP-ANALYSIS-FINT-17214.md`. Implemented on branch `zdf-dm-enhancements` (pending merge to `main`).
+
+- [x] **G1** Standalone charge-based debit/credit memo create (`create … --account`, `--auto-pay`, `--post`; Draft by default; tax-field/read-only/duplicate guards; version-aware charge shape)
+- [x] **G2** `post debit-memo|credit-memo`
+- [x] **G3** `apply credit-memo` / `unapply credit-memo` with balance checks (AC-3.1–3.4) — payment unapply (**AC-3.5**) is **deferred**: use the Zuora UI (unapply the payment from the invoice) and then `apply credit-memo`
+- [x] **G4** Global `--zuora-version` / `ZDF_ZUORA_VERSION`
+- [x] **G5** `create bill-run` waits and reports generated documents (`--no-wait`); `list credit-memos|debit-memos`; readable dependency-failure reasons
+- [x] **G6** Pull overwrite guard, global `--output-dir` / `--force`, `create … --map-to`
+- [x] **G7** `create data-query` downloads the result (`--format`), redacts presigned URLs, surfaces `errorMessage`; **decision recorded:** a read-only SELECT needs no production confirmation (`READ_ONLY_INVOCATIONS`), `delete data-query` still confirms
+- [x] **G8** Installer copies `zdf/` and `ndf/` with `cp -R` so `node_modules/.bin` symlinks survive (`scripts/test-install-symlinks.sh`)
+- [x] `Active environment: <name>` printed before every write
+
+### Live verification (intQA)
+
+Verified read/write against **intQA only** (`rest.test.zuora.com`, `isProduction:false`); **no StagingUAT or
+Production call was made in either run.**
+- **First run, 2026-11-25 (against pre-fix code @5cd2394):** acceptance-criteria checklist **47 PASS, 3 FAIL,
+  3 N/A**.
+  - The 3 FAILs (all fixed afterwards): AC-5.2 `list … --source-id` (F1), AC-5.1 debit-memo count (F2),
+    AC-1.2 version threshold (F3).
+  - Separate findings, not among the 3 FAILs: F4 (`pull bill-run` never traversed its credit memos; an extra
+    finding), F6 (`post credit-memo` printed `balance=undefined`; a cosmetic PASS), F12 (`--status`
+    case-sensitivity; Info).
+  - N/A: AC-1.7 (the 0.52 tax figure depends on StagingUAT Avalara; intQA computed 0 tax, so the printed
+    values were asserted equal to the API's), AC-2.3 (production block: intQA is the only permitted tenant;
+    unit/wiring tests only), AC-7.3 (`.gitignore` check: the output dir was under `/tmp`, not a git repo).
+- **Fixes landed** on the branch (commits 8bdcd8b..2dab710).
+- **Re-verification run, 2026-11-27 (dist built at 2dab710): 24/24 PASS, 0 FAIL.** Covered live: F1
+  (`--source-id` number/id, case-insensitive `--status`, debit `--source-id` fail-fast), F2 (report, debit
+  line, zero-document warning, runnable hint), F3 (normalization at unset/330.0, as-written warning at 257.0),
+  F4 (pull traversal), F6 (post output), plus regression checks (tax lines, apply/unapply, data-query,
+  `--debug` secret scan, `Active environment` line). **Not run live:** re-posting an already-Posted memo
+  (blocked; unit-tested only), the production block, 256.0/329.0 as-written behaviour.
+- Verified tenant facts (tax endpoint, number lookups, list keys/params, bill-run link, charge-shape matrix)
+  are recorded in `CLAUDE.md` and `README-ZDF.md` with provenance "live-verified on intQA 2026-11-25".
+- **Leftover test records on intQA (15 in total; cannot be deleted; no business data):**
+  - 6 Completed bill runs `BR-00005234`, `BR-00005235`, `BR-00005236` (first run) and `BR-00005237`,
+    `BR-00005238`, `BR-00005239` (re-verification). Zuora cannot delete a Completed run; ZDF has no
+    `delete bill-run`.
+  - 9 data-query jobs: 7 from the first run (Completed/Failed jobs are not deletable) and 2 Completed jobs
+    from the re-verification. Job metadata only.
+  - Everything else either run created was deleted (Posted documents via the account cascade).
+
+### Known limitations / follow-ups
+
+- **`template product` scaffold is rejected by the Commerce API** (pre-existing, F5, `src/commands/templates.ts`).
+  Needed changes (working body is in the live report): add `custom_fields` `Item__c` / `ProductFamily__c` on the
+  product (the scaffold's `item__c` is unknown), use `bill_cycle: {type:"default_from_customer",
+  period:"bill_cycle_period_month", period_alignment:"align_to_charge", timing:"in_advance"}` instead of
+  `"default"`, drop `state`, and use `category: "base"`.
+- **`delete` prints a scary `Failed to re-fetch <kind> …: 50000040` before the success line** (F7, pre-existing;
+  the expected disappearance is reported as a warning). Deleting a bill-run Draft invoice may also print a
+  spurious "Could not cancel invoice" before deleting anyway.
+- **PascalCase error keys (`Message` / `Code`) are not parsed** (F8): e.g. `/v1/object` errors print raw JSON
+  (`extractZuoraErrors` in `src/api/client.ts`).
+- **Payment unapply is not implemented** (AC-3.5): unapply the payment via the Zuora UI/support, outside ZDF.
+- **`deleteStaleSourceFile` risk** (pre-existing, `src/helpers/upsert-command.ts`): its any-`_zdf`-id fallback
+  can delete the file just written by a push-create on a repeated cross-tenant push-create. Needs a ticket and a test.
+- **Invoice-scoped `create credit-memo|debit-memo --invoice … -f` writes no `_zdf` into the file** (F10); use the
+  standalone path with `--map-to`.
+- **`delete account` on intQA is asynchronous and cascades** to the account's Posted documents (F9);
+  observed on intQA, not documented Zuora behavior.
+- **Tenant behavior observed once (N1, 2026-11-27) — verify before relying on it:** `post credit-memo` on a
+  bill-run-generated credit memo was followed one second later by a separate Draft invoice (earlier bill run,
+  same account) becoming Posted. ZDF sent nothing to the invoice; server-side and undocumented; the invoice
+  and its order became undeletable (clean up through the account cascade). Consider a `post credit-memo`
+  warning when the memo's `source` is `BillRun` (`src/commands/memo-actions.ts`).
+- **`list credit-memos|debit-memos --account <unknown>` hides Zuora's reason** (N3): prints `Could not resolve
+  account "…" to an id` and the 50000040 "Cannot find entity by key" only shows with `--debug`
+  (`src/helpers/list-memos.ts` `resolveAccountId`).
+- **Charge-shape "verified" list** could include `257.0 → productRatePlanChargeId+amount` (N2), or 257.0+
+  could normalize to the new shape (ruling call; `chargeShapeFor` in `src/helpers/memo-standalone.ts`).
+- **`unapply` over-amount is not pre-checked client-side** (F11); Zuora refuses it cleanly (53750030).
+- Deferred minors (from per-task reviews and fix waves):
+  - Data query: CSV row count wrong for quoted newlines; a cancelled job does not surface `errorMessage`;
+    `redact.ts` `X-Amz-` pattern can backtrack on huge keys; JSON-form `access_token` not scrubbed; `ensureToken`
+    failures can leave raw AxiosErrors; Bearer scrubber over-redacts.
+  - `list`: `toRelative` keeps the base path of `nextPage`; `--source-id` not trimmed/case-normalised and a blank
+    credit-memo `--source-id` is silently ignored; `listByKey` `reasonsText` does `String()` on an object message.
+  - `reasonText`: no length cap; null `code`/`message` entries print "null"; arrays of Errors render `[{}]`.
+  - Bill-run documents: ZOQL quote escaping; `timeoutMs: Infinity` guard; a timed-out run loses its
+    still-running context; "WAS created and executed" wording while still processing; `rulesBillRun`
+    credit-memo traversal has no pagination.
+  - Standalone create: dropped-account-field warning; credit-memo body `autoPay` passthrough; non-atomic `-f`
+    rewrite; case-sensitive tax-key/read-only-key matching; no depth cap on the tax walk; no decimal-precision
+    check; `parseFloat` accepts `330abc`/`1e3`/`Infinity` as >= 330.
+  - post/apply/unapply: PUT id not `encodeURIComponent`'d; no warning if the re-read status is not Posted;
+    before-state line omits account/currency; `--amount` rejects `86.670`; the production prompt precedes flag
+    validation; the "may have been recorded" hint can be a false positive when auth fails before the PUT.
+  - `--map-to` / snapshots: an ambiguous id match silently picks the first; a path-form `--map-to` is not
+    kind-checked; snapshot writes are not atomic; no `~` expansion for `--output-dir`; `--force` is accepted
+    silently on non-pull verbs.
+  - Pulling a `--map-to`-linked replica (its `_zdf[active].id` equals the incoming id) intentionally
+    overwrites the other env's snapshot content when the replica lands in the SAME-named file (its natural
+    key equals the snapshot's): `guardForeignSnapshot` (`src/helpers/dependency-graph.ts`) deliberately skips
+    when `_zdf[active].id` is the incoming record. It is recoverable: `mergeExistingEnvMap` keeps the other
+    env's `_zdf` entry (its id), so that snapshot can be re-pulled from its env.
+  - Installer test not wired to CI; the symlink test only checks the first `cp` line.
+
 
 ---
 
@@ -90,7 +199,8 @@ traversal), so direct OLI pull is not regularly exercised live — covered by un
 > submits→polls→`completed` (outputRows=5, dataFile returned). Docs updated (CLAUDE.md + README-ZDF.md).
 > The findings below are kept for history. **Correction note:** the first data-query fix (field rename only,
 > and a later `retries` removal) 400'd live — `retries` AND `output.target` are both required; fixed in
-> `c8fc0e3`. Remaining enhancement (low): the CLI writes the job incl. the `dataFile` URL but doesn't yet
+> `c8fc0e3`. Remaining enhancement (low; **historical — superseded**: `create data-query` now downloads the result and
+> redacts the presigned URL, see G7): the CLI wrote the job incl. the `dataFile` URL but did not
 > download/parse the result file.
 
 Surfaced during roll-out from a use-case-3 (catalog) read attempt on intQA — pull the PriceVantage
@@ -135,7 +245,7 @@ verification (resolve + `pull product <SKU>` against the live sandbox; never wri
 - **C. Fix the data-query body bug regardless of A/B** (`src/commands/data-queries.ts:64`): send the Data
   Query schema — `{ query: sql, outputFormat: 'JSON', compression: 'NONE', retries: 3 }` — and update the
   assertion in `src/__tests__/commands/data-queries.test.ts:64` (currently pins the wrong `{ queryString }`
-  shape). NOTE: Data Query is **async** (returns a result-file URL the CLI does not currently download), so
+  shape). NOTE: Data Query is **async** (returns a result-file URL; historical — the CLI now downloads it, see G7), so
   it's a poor fit for a quick ID lookup anyway — hence A/B are the better primary fixes. Still worth fixing
   since the command is advertised and currently 100% broken. (Full support later = poll the job to `completed`
   + download/parse the result file.)

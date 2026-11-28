@@ -33,7 +33,7 @@ vi.mock('../../api/client.js', () => ({
   apiPut: mockApiPut,
   apiDelete: mockApiDelete,
   apiQuery: mockApiQuery,
-  setDebug: vi.fn(),
+  setDebug: vi.fn(), setZuoraVersion: vi.fn(),
   setMaxRows: vi.fn(),
   APIQUERY_MAX_ROWS: 5000,
 }));
@@ -170,5 +170,51 @@ describe('production write policy — end-to-end through buildProgram()', () => 
     );
     // Not blocked as financial:
     expect(mockError).not.toHaveBeenCalled();
+  });
+
+  describe.each(['debit-memo', 'credit-memo'])('post %s', (kind) => {
+    const draft = { id: 'M1', status: 'Draft', amount: 10, taxAmount: 1, balance: 0 };
+
+    it('BLOCKS on prod without --allow-prod-financial: zero PUT, exit 1', async () => {
+      const code = await run(['--yes', 'post', kind, 'X']);
+      expect(code).toBe(1);
+      expect(mockApiPut).not.toHaveBeenCalled();
+      expect(mockError.mock.calls.some((c) => /financial/i.test(String(c[0])))).toBe(true);
+    });
+
+    it('ALLOWS on prod with --allow-prod-financial --yes: one PUT to /post', async () => {
+      mockApiGet.mockResolvedValue(draft);
+      mockApiPut.mockResolvedValue({ success: true });
+      const code = await run(['--allow-prod-financial', '--yes', 'post', kind, 'X']);
+      expect(code).toBe(0);
+      expect(mockApiPut).toHaveBeenCalledTimes(1);
+      expect(mockApiPut).toHaveBeenCalledWith(`/v1/${kind}s/M1/post`, {});
+    });
+  });
+  describe.each([
+    ['apply', ['--invoice', 'INV1']],
+    ['apply', ['--debit-memo', 'DM1', '--amount', '1']],
+    ['unapply', ['--invoice', 'INV1', '--amount', '1']],
+    ['unapply', ['--debit-memo', 'DM1', '--amount', '1']],
+  ])('%s credit-memo %j', (verb, flags) => {
+    it('BLOCKS on prod without --allow-prod-financial (even with --yes): zero GET/PUT, exit 1', async () => {
+      const code = await run(['--yes', verb, 'credit-memo', 'CM1', ...flags]);
+      expect(code).toBe(1);
+      expect(mockApiPut).not.toHaveBeenCalled();
+      expect(mockApiGet).not.toHaveBeenCalled();
+      expect(mockError.mock.calls.some((c) => /financial/i.test(String(c[0])))).toBe(true);
+    });
+
+    it('ALLOWS on prod with --allow-prod-financial --yes: one PUT to the credit memo endpoint', async () => {
+      mockApiGet.mockImplementation(async (path: string) =>
+        path.startsWith('/v1/credit-memos/')
+          ? { id: 'C1', number: 'CM1', status: 'Posted', unappliedAmount: 10 }
+          : { id: 'T1', number: 'T1', invoiceNumber: 'T1', status: 'Posted', balance: 10 });
+      mockApiPut.mockResolvedValue({ success: true });
+      const code = await run(['--allow-prod-financial', '--yes', verb, 'credit-memo', 'CM1', ...flags]);
+      expect(code).toBe(0);
+      expect(mockApiPut).toHaveBeenCalledTimes(1);
+      expect(mockApiPut.mock.calls[0][0]).toBe(`/v1/credit-memos/C1/${verb}`);
+    });
   });
 });

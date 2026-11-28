@@ -4,6 +4,7 @@ import { getActiveEnv } from '../auth/config.js';
 import { ensureToken } from '../auth/token.js';
 import type { ZuoraErrorResponse } from '../types.js';
 import { output } from '../helpers/output.js';
+import { redactPresigned, scrubSecrets } from '../helpers/redact.js';
 
 let debugEnabled = false;
 
@@ -11,8 +12,35 @@ export function setDebug(enabled: boolean): void {
   debugEnabled = enabled;
 }
 
+let zuoraVersionOverride: string | undefined;
+
+export function setZuoraVersion(v: string | undefined): void {
+  zuoraVersionOverride = v;
+}
+
+export function getZuoraVersion(): string | undefined {
+  const v = zuoraVersionOverride ?? process.env.ZDF_ZUORA_VERSION;
+  return v === undefined || v === '' ? undefined : v;
+}
+
+export function zuoraVersionAtLeast(min: number): boolean {
+  const v = getZuoraVersion();
+  if (v === undefined) return false;
+  const n = parseFloat(v);
+  return !Number.isNaN(n) && n >= min;
+}
+
+/** `--debug` logger. EVERY argument is rendered to text and passed through `scrubSecrets`, so no
+ * debug line can carry a bearer token, `client_secret` / `access_token` parameter or presigned
+ * `X-Amz-*` value — whatever a request body, response body or gateway-echoed error body holds. */
 function log(...args: unknown[]): void {
-  if (debugEnabled) console.error('[zdf:debug]', ...args);
+  if (!debugEnabled) return;
+  const safe = args.map((a) => {
+    let text: string;
+    try { text = typeof a === 'string' ? a : JSON.stringify(a) ?? String(a); } catch { text = '<unserializable>'; }
+    return scrubSecrets(text);
+  });
+  console.error('[zdf:debug]', ...safe);
 }
 
 function createAxiosInstance(baseUrl: string): AxiosInstance {
@@ -26,8 +54,9 @@ async function request<T>(method: string, path: string, data?: unknown): Promise
 
   const attempt = async (bearerToken: string): Promise<T> => {
     log(`→ ${method} ${env.baseUrl}${path}`);
-    if (data !== undefined) log('  request body:', JSON.stringify(data, null, 2));
+    if (data !== undefined) log('  request body:', typeof data === 'string' ? redactPresigned(data) : JSON.stringify(redactPresigned(data), null, 2));
 
+    const zuoraVersion = getZuoraVersion();
     const response = await client.request<T>({
       method,
       url: path,
@@ -35,10 +64,11 @@ async function request<T>(method: string, path: string, data?: unknown): Promise
       headers: {
         Authorization: `Bearer ${bearerToken}`,
         'Content-Type': 'application/json',
+        ...(zuoraVersion ? { 'zuora-version': zuoraVersion } : {}),
       },
     });
     log(`← ${response.status} ${method} ${path}`);
-    log('  response body:', JSON.stringify(response.data, null, 2));
+    log('  response body:', JSON.stringify(redactPresigned(response.data), null, 2));
     return response.data;
   };
 
@@ -124,23 +154,26 @@ function handleAxiosError(err: unknown, method: string, path: string): never {
   if (axiosErr.response) {
     const { status, data: body } = axiosErr.response;
     log(`← ${status} ${method} ${path} (error)`);
-    log('  error body:', JSON.stringify(body, null, 2));
-    const errors = extractZuoraErrors(body);
+    log('  error body:', JSON.stringify(redactPresigned(body), null, 2));
+    // Everything built from the body reaches stderr / CI logs: scrub it (a gateway can echo headers).
+    const errors = extractZuoraErrors(body).map((e) => ({ code: e.code, message: scrubSecrets(e.message) }));
     const bodyMessage = body?.message;
     let message =
       typeof bodyMessage === 'string' && bodyMessage.length > 0
-        ? bodyMessage
+        ? scrubSecrets(bodyMessage)
         : errors.length > 0 && errors[0].message.length > 0
           ? errors[0].message
           : `HTTP ${status}`;
 
     // If we ended up with a bare HTTP status but the body is non-empty, append a snippet
-    // so no error detail is ever fully swallowed when not in --debug mode
+    // so no error detail is ever fully swallowed when not in --debug mode. The snippet ends up on
+    // stderr (and CI logs), so it is redacted first: presigned-S3 values (`redactPresigned`, e.g. a
+    // job record's `dataFile` echoed in a 5xx body) and bearer / secret parameters (`scrubSecrets`).
     if (message === `HTTP ${status}` && body && typeof body === 'object' && Object.keys(body).length > 0) {
-      const snippet = JSON.stringify(body).substring(0, 500);
+      const snippet = scrubSecrets(JSON.stringify(redactPresigned(body))).substring(0, 500);
       message = `HTTP ${status}: ${snippet}${snippet.length === 500 ? '...' : ''}`;
     } else if (message === `HTTP ${status}` && body && typeof body === 'string' && body.length > 0) {
-      const snippet = body.substring(0, 500);
+      const snippet = scrubSecrets(redactPresigned(body)).substring(0, 500);
       message = `HTTP ${status}: ${snippet}${snippet.length === 500 ? '...' : ''}`;
     }
 
@@ -150,6 +183,19 @@ function handleAxiosError(err: unknown, method: string, path: string): never {
       errors,
     };
     throw zuoraErr;
+  }
+  // Transport failure (no HTTP response: ECONNREFUSED, ETIMEDOUT, DNS, …). A raw AxiosError
+  // carries `config.headers.Authorization` (the bearer token) and `request._header`, so it must
+  // never escape this module — any caller that dumps it (e.g. `--debug`) would print the token.
+  // Rethrow a fresh Error with only the safe fields: message, code and method + path.
+  if ((err as { isAxiosError?: unknown } | null)?.isAxiosError === true) {
+    log(`✖ ${method} ${path} (no response: ${axiosErr.code ?? 'unknown'})`);
+    const safe = new Error(scrubSecrets(typeof axiosErr.message === 'string' && axiosErr.message ? axiosErr.message : 'request failed')) as Error & {
+      code?: string; config?: { method: string; url: string };
+    };
+    if (typeof axiosErr.code === 'string') safe.code = axiosErr.code;
+    safe.config = { method, url: path.replace(/[?#].*$/, '') };
+    throw safe;
   }
   throw err;
 }

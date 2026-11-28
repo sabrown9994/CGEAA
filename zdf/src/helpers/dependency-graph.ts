@@ -1,11 +1,17 @@
+import { reasonText } from './reason-text.js';
+import { listByKey } from './list-shape.js';
 import { apiGet, apiQuery } from '../api/client.js';
-import { writeResourceFile, deleteResourceFile } from './file-io.js';
+import { writeResourceFile, deleteResourceFileForActiveEnv, readResourceFileIfExists, resolveFilePath } from './file-io.js';
 import { output } from './output.js';
 import { assertReadSuccess } from './zuora-response.js';
 import { startProgress, updateProgress, stopProgress } from './progress.js';
-import { setEnvEntry, activeEnvName, mergeExistingEnvMap } from './env-map.js';
+import { setEnvEntry, activeEnvName, mergeExistingEnvMap, ENV_MAP_KEY } from './env-map.js';
 import { crossTenantKeyValue } from './upsert.js';
-import { CROSS_TENANT, recordId } from './resource-registry.js';
+import { CROSS_TENANT, recordId, fileNameFor } from './resource-registry.js';
+import { getForceOverwrite } from './snapshot-options.js';
+
+// `--force` (global option) — set per invocation by runCommand. See snapshot-options.ts.
+export { setForceOverwrite, getForceOverwrite } from './snapshot-options.js';
 
 let noDependency = false;
 export function setNoDependency(flag: boolean): void { noDependency = flag; }
@@ -53,7 +59,7 @@ function recordDependencyFailure(parent: Parent, dependent: string, err: unknown
   dependencyFailures.push({
     parent: `${parent.resource} ${parent.id}`,
     dependent,
-    reason: err instanceof Error ? err.message : String(err),
+    reason: reasonText(err),
   });
 }
 
@@ -103,6 +109,58 @@ export function getMaxItems(): number {
 }
 
 type Action = 'pull' | 'push' | 'delete';
+
+// The action of the current TOP-LEVEL resolveAndSync. The pull overwrite guard keys on this rather
+// than the per-node action: a push/delete re-sync traverses its children with action 'pull' too
+// (e.g. a memo push re-fetches its parent account), and those re-fetches deliberately rewrite local
+// files from the active tenant (the cross-tenant push flow) — they must stay unguarded.
+let topLevelAction: Action | null = null;
+
+/** Thrown by the pull overwrite guard. A top-level pull rethrows it (normal command failure, exit
+ * 1); a traversal child's refusal is recorded as a dependency failure like any other child error. */
+class OverwriteRefusedError extends Error {}
+
+/**
+ * AC-6 pull overwrite guard (FINT-17214 G6). Pulling a cross-tenant resource writes it under its
+ * natural-key filename, and natural keys (invoice/memo numbers, account numbers) can coincide across
+ * tenants — so a StagingUAT pull can silently replace a Production snapshot's content (only `_zdf`
+ * accumulates). Refuses when the existing file at the write path holds ANOTHER env's data: it has a
+ * `_zdf` map, its own id equals `_zdf[X].id` for some env X ≠ active, and its `_zdf[active].id` is
+ * not the incoming record's id. Files without `_zdf` (hand-made / pre-existing) and files whose
+ * `_zdf[active].id` IS the incoming record (same-env re-pull; re-pull after a cross-tenant push into
+ * this tenant) are never blocked. `--force`
+ * proceeds with a warning.
+ */
+function guardForeignSnapshot(resource: string, id: string, record: Record<string, unknown>, active: string): void {
+  const fileName = fileNameFor(resource, id, record);
+  const existing = readResourceFileIfExists(resource, fileName);
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) return;
+  const map = (existing as Record<string, unknown>)[ENV_MAP_KEY];
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+  const envMap = map as Record<string, unknown>;
+  // Skip ONLY when the file already maps the active env to THIS very record (same-env re-pull, or a
+  // re-pull after a push into this tenant). Any other `_zdf[active]` — a different id (e.g. a replica
+  // linked via `create … --map-to`, while an unrelated memo here shares the number) or no id at all —
+  // must not disable the guard, or that link and the snapshot content would be silently replaced.
+  const activeEntry = envMap[active];
+  const incomingId = recordId(record) ?? id;
+  if (activeEntry && typeof activeEntry === 'object' && (activeEntry as Record<string, unknown>)['id'] === incomingId) return;
+  const ownId = recordId(existing as Record<string, unknown>);
+  if (!ownId) return;
+  const holder = Object.keys(envMap).find((env) => {
+    const entry = envMap[env];
+    return env !== active && !!entry && typeof entry === 'object' && (entry as Record<string, unknown>)['id'] === ownId;
+  });
+  if (!holder) return;
+  const path = resolveFilePath(resource, fileName);
+  if (getForceOverwrite()) {
+    output.warn(`--force: ${path} previously held ${holder} data; overwriting it with ${active} data (its ${ENV_MAP_KEY} entries are kept).`);
+    return;
+  }
+  throw new OverwriteRefusedError(
+    `${path} holds ${holder} data; pulling from ${active} would overwrite it. Use --output-dir <path> or --force.`
+  );
+}
 
 interface ResourceRecord extends Record<string, unknown> {
   success?: boolean;
@@ -193,7 +251,9 @@ async function fetchAndWrite(resource: string, id: string, parent?: Parent): Pro
     // AFTER sub-items are embedded and BEFORE writing, and must never affect the natural-key
     // filename (fileNameFor reads only NATURAL_KEY fields, never `_zdf`).
     if (resource in CROSS_TENANT) {
-      const withActive = setEnvEntry(record, activeEnvName(), {
+      const active = activeEnvName();
+      if (topLevelAction === 'pull') guardForeignSnapshot(resource, id, record, active);
+      const withActive = setEnvEntry(record, active, {
         id: recordId(record) ?? id,
         key: crossTenantKeyValue(resource, record),
       }) as ResourceRecord;
@@ -209,9 +269,25 @@ async function fetchAndWrite(resource: string, id: string, parent?: Parent): Pro
     if (parent === undefined) lastPulledPath = writtenPath;
     return record;
   } catch (err: unknown) {
+    // A top-level pull refusal is the command's failure, not a fetch problem — surface it as is.
+    if (err instanceof OverwriteRefusedError && parent === undefined) throw err;
     const status = (err as { statusCode?: number }).statusCode;
     if (status === 404) {
-      deleteResourceFile(resource, id);
+      // The record is gone in the ACTIVE env — remove only a local file holding THAT env's copy. A
+      // file linked to another env (e.g. a Production snapshot whose `_zdf.StagingUAT.id` is this
+      // id, via `create … --map-to`) is kept: a 404 here says nothing about the other tenant.
+      let active: string | undefined;
+      try { active = activeEnvName(); } catch { active = undefined; }
+      const { kept } = deleteResourceFileForActiveEnv(resource, id, active);
+      const where = active ?? 'the active environment';
+      for (const k of kept) {
+        output.warn(
+          `${resource} ${id} was not found (404) in ${where}; kept ${k.path} ` +
+          (k.linkedTo.length
+            ? `(file kept because it is linked to ${k.linkedTo.join(', ')}).`
+            : `(could not confirm it belongs to ${where}).`)
+        );
+      }
       return null;
     }
     output.warn(`Failed to re-fetch ${resource} ${id}: ${(err as Error).message}`);
@@ -243,7 +319,7 @@ export async function resolveAndSync(
   // A call with no parent is the top-level request (command actions always call it this way).
   // Reset the per-pull failure collector on entry and flush the consolidated warning on exit.
   const isTopLevel = parent === undefined;
-  if (isTopLevel) { dependencyFailures = []; lastPulledPath = null; }
+  if (isTopLevel) { dependencyFailures = []; lastPulledPath = null; topLevelAction = action; }
 
   const key = `${resource}:${id}`;
   if (visited.has(key)) return false;
@@ -471,7 +547,7 @@ async function rulesBillRun(id: string, action: Action, record: ResourceRecord, 
 
   // Each child-lookup below is independently wrapped (via traverseCategory): intQA has been
   // observed to reject some of these ZOQL/GET calls with HTTP 400 (e.g. INVALID_TYPE on
-  // Invoice/DebitMemo ZOQL), which would otherwise throw out of rulesBillRun and abort the
+  // Invoice ZOQL), which would otherwise throw out of rulesBillRun and abort the
   // entire pull for any account that has bill-runs. Instead the whole category is recorded as
   // a dependency failure and traversal continues; the top-level pull emits a consolidated
   // "dependent objects of bill-run <id> were not pulled: …" warning.
@@ -479,11 +555,17 @@ async function rulesBillRun(id: string, action: Action, record: ResourceRecord, 
     () => apiQuery<{ Id: string }>(`SELECT Id FROM Invoice WHERE BillRunId = '${id}'`),
     (inv) => resolveAndSync('invoice', inv.Id, action, visited, self).then(() => undefined));
 
+  // Credit memos store the bill-run NUMBER in `sourceId`, and the live list key is lowercase
+  // `creditmemos` (read case-insensitively; a `success:false` envelope throws → recorded failure).
   await traverseCategory(self, 'credit-memos',
-    () => apiGet<{ creditMemos?: Array<{ id: string }> }>(`/v1/credit-memos?sourceId=${(record['billRunNumber'] as string) ?? id}`).then((r) => r.creditMemos ?? []),
+    () => {
+      const path = `/v1/credit-memos?sourceId=${encodeURIComponent((record['billRunNumber'] as string) ?? id)}`;
+      return apiGet<Record<string, unknown>>(path).then((r) => listByKey(r, 'creditmemos', path) as Array<{ id: string }>);
+    },
     (cm) => resolveAndSync('credit-memo', cm.id, action, visited, self).then(() => undefined));
 
-  await traverseCategory(self, 'debit-memos',
-    () => apiQuery<{ Id: string }>(`SELECT Id FROM DebitMemo WHERE BillRunId = '${id}'`),
-    (dm) => resolveAndSync('debit-memo', dm.Id, action, visited, self).then(() => undefined));
+  // No debit-memo traversal: debit memos carry no bill-run link on this tenant (no sourceId; the
+  // list rejects `?sourceId=` with 50000020) and `SELECT Id FROM DebitMemo WHERE BillRunId` fails
+  // with INVALID_TYPE on every run — verified live on intQA (task 13). The old lookup only produced
+  // a spurious "debit-memos were not pulled" warning on every `pull bill-run`.
 }

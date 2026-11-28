@@ -3,11 +3,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const mockGet = vi.hoisted(() => vi.fn());
 const mockQuery = vi.hoisted(() => vi.fn());
 const mockWrite = vi.hoisted(() => vi.fn());
-const mockDeleteFile = vi.hoisted(() => vi.fn());
+const mockDeleteFile = vi.hoisted(() => vi.fn(() => ({ deleted: null, kept: [] as Array<{ path: string; linkedTo: string[] }> })));
 const mockReadFile = vi.hoisted(() => vi.fn((): unknown => { throw new Error('No file found.'); }));
 const mockReadFileIfExists = vi.hoisted(() => vi.fn((): unknown => undefined));
 vi.mock('../../api/client.js', () => ({ apiGet: mockGet, apiQuery: mockQuery, setDebug: vi.fn() }));
-vi.mock('../../helpers/file-io.js', () => ({ writeResourceFile: mockWrite, deleteResourceFile: mockDeleteFile, readResourceFile: mockReadFile, readResourceFileIfExists: mockReadFileIfExists }));
+vi.mock('../../helpers/file-io.js', () => ({ writeResourceFile: mockWrite, deleteResourceFileForActiveEnv: mockDeleteFile, readResourceFile: mockReadFile, readResourceFileIfExists: mockReadFileIfExists, resolveFilePath: (r: string, n: string) => `out/${r}/${n}.json` }));
 vi.mock('../../helpers/output.js', () => ({ output: { success: vi.fn(), info: vi.fn(), error: vi.fn(), warn: vi.fn() } }));
 vi.mock('../../auth/config.js', () => ({ getActiveEnv: () => ({ isProduction: false, name: 'sandbox' }) }));
 
@@ -18,11 +18,13 @@ import {
   FETCH_ALL_ITEMS_MAX,
   setMaxTraversalNodes,
   setMaxItems,
+  setForceOverwrite,
 } from '../../helpers/dependency-graph.js';
 import { output } from '../../helpers/output.js';
 
 beforeEach(() => { vi.clearAllMocks(); });
 afterEach(() => {
+  setForceOverwrite(false);
   setMaxTraversalNodes(MAX_TRAVERSAL_NODES);
   setMaxItems(FETCH_ALL_ITEMS_MAX);
 });
@@ -470,7 +472,7 @@ describe('rulesBillRun — child-lookup failures warn and continue instead of ab
     expect((output.warn as ReturnType<typeof vi.fn>).mock.calls[0][0]).toMatch(/dependent objects of bill-run BR-002 were not pulled: credit-memos/);
   });
 
-  it('warns and continues when the DebitMemo ZOQL 400s, and still resolves the invoice lookup', async () => {
+  it('resolves the invoice lookup and runs no DebitMemo ZOQL (no bill-run link on debit memos, task 13 F4)', async () => {
     mockGet.mockImplementation(async (url: string) => {
       if (url === '/v1/bill-runs/BR-003') return { id: 'BR-003', accountId: 'ACC-001', billRunNumber: 'BR-NUM-003', success: true };
       if (url === '/v1/invoices/INV-001') return { id: 'INV-001', accountId: 'ACC-001', success: true };
@@ -487,8 +489,8 @@ describe('rulesBillRun — child-lookup failures warn and continue instead of ab
     await expect(resolveAndSync('bill-run', 'BR-003', 'pull', new Set(['account:ACC-001']))).resolves.toBe(true);
 
     expect(mockGet).toHaveBeenCalledWith('/v1/invoices/INV-001');
-    expect(output.warn).toHaveBeenCalledTimes(1);
-    expect((output.warn as ReturnType<typeof vi.fn>).mock.calls[0][0]).toMatch(/dependent objects of bill-run BR-003 were not pulled: debit-memos/);
+    expect(mockQuery.mock.calls.some((c) => String(c[0]).includes('FROM DebitMemo'))).toBe(false);
+    expect(output.warn).not.toHaveBeenCalled();
   });
 
   it('does not warn when all bill-run child lookups succeed', async () => {
@@ -506,15 +508,14 @@ describe('rulesBillRun — child-lookup failures warn and continue instead of ab
   });
 
   it('collects MULTIPLE failed categories into a SINGLE consolidated warning per parent', async () => {
-    // Invoice AND DebitMemo ZOQL both 400; credit-memo GET ok (empty).
+    // Invoice ZOQL 400s AND the credit-memo GET 400s (the DebitMemo lookup no longer exists — task 13 F4).
     mockGet.mockImplementation(async (url: string) => {
       if (url === '/v1/bill-runs/BR-005') return { id: 'BR-005', accountId: 'ACC-001', billRunNumber: 'BR-NUM-005', success: true };
-      if (url.startsWith('/v1/credit-memos?sourceId=')) return { creditMemos: [] };
+      if (url.startsWith('/v1/credit-memos?sourceId=')) throw Object.assign(new Error('bad request'), { statusCode: 400 });
       return {};
     });
     mockQuery.mockImplementation(async (zoql: string) => {
       if (zoql.includes('FROM Invoice')) throw Object.assign(new Error('invalid type: invoice'), { statusCode: 400 });
-      if (zoql.includes('FROM DebitMemo')) throw Object.assign(new Error('invalid type: debitmemo'), { statusCode: 400 });
       return [];
     });
 
@@ -525,11 +526,74 @@ describe('rulesBillRun — child-lookup failures warn and continue instead of ab
     const msg = (output.warn as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
     expect(msg).toMatch(/dependent objects of bill-run BR-005 were not pulled/);
     expect(msg).toMatch(/invoices/);
-    expect(msg).toMatch(/debit-memos/);
+    expect(msg).toMatch(/credit-memos/);
     // and the structured collector records both
     const failures = getDependencyFailures();
-    expect(failures.map((f) => f.dependent).sort()).toEqual(['debit-memos', 'invoices']);
+    expect(failures.map((f) => f.dependent).sort()).toEqual(['credit-memos', 'invoices']);
     expect(failures.every((f) => f.parent === 'bill-run BR-005')).toBe(true);
+  });
+});
+
+describe('rulesBillRun — live intQA shapes (task 13 F4)', () => {
+  // Trimmed live responses: the credit-memo list key is lowercase `creditmemos`; debit memos carry no
+  // bill-run link and `SELECT Id FROM DebitMemo WHERE BillRunId` is INVALID_TYPE on every run.
+  const BR_ID = '8a8aa1d2a212aa7101a214a4df73737a';
+  const CM_ID = '8a8aa0e3a212ac3801a214a4e7b15899';
+  const route = () => mockGet.mockImplementation(async (url: string) => {
+    if (url === `/v1/bill-runs/${BR_ID}`) return { success: true, id: BR_ID, billRunNumber: 'BR-00005236', status: 'Completed', invoiceDate: '2026-11-25' };
+    if (url.startsWith('/v1/credit-memos?sourceId=')) return { creditmemos: [{ id: CM_ID, number: 'CMCG00055562', status: 'Draft', source: 'BillRun', sourceId: 'BR-00005236' }], success: true };
+    if (url === `/v1/credit-memos/${CM_ID}`) return { success: true, id: CM_ID, number: 'CMCG00055562', status: 'Draft', sourceId: 'BR-00005236' };
+    if (url.startsWith(`/v1/credit-memos/${CM_ID}/items`)) return { success: true, items: [] };
+    return {};
+  });
+
+  it('pulls the run\'s credit memo from the lowercase `creditmemos` list key, by bill-run number', async () => {
+    route();
+    mockQuery.mockResolvedValue([]);
+    await expect(resolveAndSync('bill-run', BR_ID, 'pull', new Set())).resolves.toBe(true);
+    expect(mockGet).toHaveBeenCalledWith('/v1/credit-memos?sourceId=BR-00005236');
+    expect(mockGet).toHaveBeenCalledWith(`/v1/credit-memos/${CM_ID}`);
+  });
+
+  it('makes no DebitMemo ZOQL lookup and so never warns about debit memos', async () => {
+    route();
+    mockQuery.mockImplementation(async (zoql: string) => {
+      if (zoql.includes('FROM DebitMemo')) throw { statusCode: 400, message: 'invalid type specified: debitmemo', errors: [{ code: 'INVALID_TYPE', message: 'invalid type specified: debitmemo' }] };
+      return [];
+    });
+    await resolveAndSync('bill-run', BR_ID, 'pull', new Set());
+    expect(mockQuery.mock.calls.some((c) => /DebitMemo/i.test(String(c[0])))).toBe(false);
+    expect(output.warn).not.toHaveBeenCalled();
+    expect(getDependencyFailures()).toHaveLength(0);
+  });
+
+  it('a success:false credit-memo list is recorded as a credit-memos dependency failure (not silently empty)', async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === `/v1/bill-runs/${BR_ID}`) return { success: true, id: BR_ID, billRunNumber: 'BR-00005236' };
+      if (url.startsWith('/v1/credit-memos?')) return { success: false, reasons: [{ code: 50000020, message: 'Cannot resolve parameter : sourceId' }] };
+      return {};
+    });
+    mockQuery.mockResolvedValue([]);
+    await resolveAndSync('bill-run', BR_ID, 'pull', new Set());
+    expect(output.warn).toHaveBeenCalledWith(expect.stringMatching(/not pulled: credit-memos .*50000020/));
+  });
+});
+
+describe('dependency failure reason text', () => {
+  it('shows the server message for a thrown Zuora error object, never [object Object]', async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === '/v1/bill-runs/BR-006') return { id: 'BR-006', accountId: 'ACC-001', billRunNumber: 'BR-NUM-006', success: true };
+      if (url.startsWith('/v1/credit-memos?sourceId=')) return { creditMemos: [] };
+      return {};
+    });
+    mockQuery.mockImplementation(async (zoql: string) => {
+      if (zoql.includes('FROM Invoice')) throw { statusCode: 400, message: 'invalid type: invoice', errors: [] };
+      return [];
+    });
+    await resolveAndSync('bill-run', 'BR-006', 'pull', new Set(['account:ACC-001']));
+    const msg = (output.warn as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(msg).toContain('invalid type: invoice');
+    expect(msg).not.toContain('[object Object]');
   });
 });
 
@@ -607,7 +671,10 @@ describe('resolveAndSync populates the cross-tenant _zdf env map on pull', () =>
     }));
   });
 
-  it('ACCUMULATES across envs: a file already carrying _zdf.prod ends up with BOTH _zdf.prod and _zdf.<activeEnv> after a re-fetch — even when the REAL cross-tenant internal id differs', async () => {
+  // AC-6: this used to be a plain 'pull'. A file whose own id is _zdf.prod.id (a prod snapshot) with
+  // no _zdf.<active> entry is exactly what the pull overwrite guard now refuses by default, so the
+  // accumulation contract is exercised on the push re-sync path (unguarded) and on a forced pull.
+  it('ACCUMULATES across envs: a file already carrying _zdf.prod ends up with BOTH _zdf.prod and _zdf.<activeEnv> after a (push) re-fetch — even when the REAL cross-tenant internal id differs', async () => {
     // The genuine cross-tenant case: same logical account, but a DIFFERENT internal id in this
     // tenant ('intqa-999' vs the prior tenant's 'prod-abc') — accountNumber ('ACG1') is the only
     // thing that's stable across tenants. The merge lookup must key on THAT, not on either id.
@@ -619,7 +686,7 @@ describe('resolveAndSync populates the cross-tenant _zdf env map on pull', () =>
       basicInfo: { id: 'intqa-999', accountNumber: 'ACG1' },
       success: true,
     });
-    await resolveAndSync('account', 'intqa-999', 'pull', new Set());
+    await resolveAndSync('account', 'intqa-999', 'push', new Set());
 
     // The merge lookup used the NATURAL-KEY filename ('ACG1'), NOT the fetch id ('intqa-999') —
     // this is the actual fix; the old id-keyed lookup would have missed the existing file.
@@ -630,6 +697,68 @@ describe('resolveAndSync populates the cross-tenant _zdf env map on pull', () =>
       prod: { id: 'prod-abc', key: 'ACG1-PROD' },
       sandbox: { id: 'intqa-999', key: 'ACG1' },
     });
+  });
+});
+
+describe('pull overwrite guard (AC-6) — fetchAndWrite', () => {
+  const prodFile = () => ({
+    basicInfo: { id: 'prod-abc', accountNumber: 'ACG1' },
+    _zdf: { prod: { id: 'prod-abc', key: 'ACG1' } },
+  });
+
+  it('top-level pull over another env\'s snapshot THROWS the exact refusal and writes nothing', async () => {
+    mockReadFileIfExists.mockReturnValueOnce(prodFile());
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).rejects.toThrow(
+      'out/account/ACG1.json holds prod data; pulling from sandbox would overwrite it. Use --output-dir <path> or --force.'
+    );
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('forced: proceeds, warns, and keeps the other env entry', async () => {
+    setForceOverwrite(true);
+    mockReadFileIfExists.mockReturnValue(prodFile());
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    mockQuery.mockResolvedValue([]);
+    await resolveAndSync('account', 'sbx-1', 'pull', new Set());
+    mockReadFileIfExists.mockReset(); mockReadFileIfExists.mockReturnValue(undefined);
+    const written = mockWrite.mock.calls.find(([r]) => r === 'account')?.[2] as Record<string, unknown>;
+    expect(written['_zdf']).toEqual({ prod: { id: 'prod-abc', key: 'ACG1' }, sandbox: { id: 'sbx-1', key: 'ACG1' } });
+    expect(output.warn).toHaveBeenCalledWith(expect.stringContaining('out/account/ACG1.json previously held prod data'));
+  });
+
+  it('not triggered when the file\'s own id does not match the other env\'s _zdf id', async () => {
+    mockReadFileIfExists.mockReturnValueOnce({ basicInfo: { id: 'something-else', accountNumber: 'ACG1' }, _zdf: { prod: { id: 'prod-abc', key: 'ACG1' } } });
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    mockQuery.mockResolvedValue([]);
+    await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).resolves.toBe(true);
+  });
+
+  it('a _zdf[active] entry mapping a DIFFERENT id does not disable the guard (post --map-to collision)', async () => {
+    mockReadFileIfExists.mockReturnValueOnce({ ...prodFile(), _zdf: { prod: { id: 'prod-abc', key: 'ACG1' }, sandbox: { id: 'sbx-linked', key: 'ACG1' } } });
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-other', accountNumber: 'ACG1' }, success: true });
+    await expect(resolveAndSync('account', 'sbx-other', 'pull', new Set())).rejects.toThrow('holds prod data');
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('an empty _zdf[active] object does not disable the guard', async () => {
+    mockReadFileIfExists.mockReturnValueOnce({ ...prodFile(), _zdf: { prod: { id: 'prod-abc', key: 'ACG1' }, sandbox: {} } });
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).rejects.toThrow('holds prod data');
+  });
+
+  it('same-env re-pull whose _zdf[active].id equals the incoming id is allowed', async () => {
+    mockReadFileIfExists.mockReturnValueOnce({ ...prodFile(), _zdf: { prod: { id: 'prod-abc', key: 'ACG1' }, sandbox: { id: 'sbx-1', key: 'ACG1' } } });
+    mockGet.mockResolvedValueOnce({ basicInfo: { id: 'sbx-1', accountNumber: 'ACG1' }, success: true });
+    mockQuery.mockResolvedValue([]);
+    await expect(resolveAndSync('account', 'sbx-1', 'pull', new Set())).resolves.toBe(true);
+  });
+
+  it('not applied to non-cross-tenant resources (contact)', async () => {
+    mockReadFileIfExists.mockReturnValue({ id: 'prod-c', _zdf: { prod: { id: 'prod-c', key: null } } });
+    mockGet.mockResolvedValueOnce({ id: 'CON-001', success: true });
+    await expect(resolveAndSync('contact', 'CON-001', 'pull', new Set())).resolves.toBe(true);
+    mockReadFileIfExists.mockReset(); mockReadFileIfExists.mockReturnValue(undefined);
   });
 });
 
@@ -656,7 +785,8 @@ describe('resolveAndSync top-level return value (drives pull command success/exi
     mockGet.mockRejectedValueOnce(Object.assign(new Error('not found'), { statusCode: 404 }));
     const result = await resolveAndSync('account', 'ACC-DELETED', 'pull', new Set());
     expect(result).toBe(false);
-    expect(mockDeleteFile).toHaveBeenCalledWith('account', 'ACC-DELETED');
+    // 404 cleanup is scoped to the ACTIVE env's file (fix wave D1) — the active env name is passed.
+    expect(mockDeleteFile).toHaveBeenCalledWith('account', 'ACC-DELETED', 'sandbox');
   });
 
   it('returns true for a successful top-level pull with no dependency traversal errors', async () => {
