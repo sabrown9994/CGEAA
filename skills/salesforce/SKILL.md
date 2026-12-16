@@ -1,12 +1,6 @@
 ---
 name: salesforce
-description: >-
-  Use when a task involves Salesforce deployment or org operations via the CGEAA `cgeaa` CLI —
-  validating or deploying metadata to an org, running Apex tests, generating a package.xml
-  manifest, diffing local source against an org (or two orgs), managing Apex debug logs, rolling
-  back a feature branch, or listing/opening authenticated orgs. Trigger on mentions of Salesforce
-  deploy/validate/test, `cgeaa deploy`, `sf`/`sfdx` org work, package.xml/manifest, Apex tests or
-  logs, or promoting metadata between Salesforce sandboxes.
+description: "Use when a task involves Salesforce deployment or org operations via the CGEAA `cgeaa` CLI: validating or deploying metadata to an org, running Apex tests, generating a package.xml manifest, diffing local source against an org (or two orgs), managing Apex debug logs, rolling back a feature branch, or listing/opening authenticated orgs. Trigger on Salesforce deploy/validate/test, `cgeaa deploy`, `sf`/`sfdx` org work, package.xml/manifest, Apex tests or logs, or promoting metadata between Salesforce sandboxes."
 ---
 
 # Using CGEAA for Salesforce (`cgeaa <command>`)

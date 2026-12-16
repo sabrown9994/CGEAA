@@ -29,7 +29,8 @@ CGEAA/
 │   ├── zuora.sh           # Zuora dispatch — delegates to the zdf binary
 │   ├── netsuite.sh        # NetSuite dispatch — delegates to the ndf binary
 │   └── *.sh               # Salesforce modules (deploy, validate, test, logs, diff, …)
-├── scripts/               # Repo maintenance scripts (e.g. sync-netsuite-skills.sh)
+├── marketplace/cg-eaa/    # Marketplace-only plugin files (plugin.json, README, CHANGELOG) for cg-eaa
+├── scripts/               # Repo maintenance scripts (sync-netsuite-skills.sh, publish-plugin.sh)
 ├── skills/                # Claude Code skills shipped with the plugin
 │   ├── salesforce/        # Team-authored — teaches the `cgeaa` Salesforce CLI
 │   ├── zuora/             # Team-authored — teaches `cgeaa zuora ...` (ZDF)
@@ -112,6 +113,54 @@ credit-memo`, `list credit-memos|debit-memos`, global `--zuora-version` / `--out
 bill-run document report, and data-query result download. First live run against intQA 2026-11-25 (findings fixed on the
 branch); fixes re-verified live on intQA 2026-11-27 (24/24 checks). See `zdf/CLAUDE.md` and `zdf/README-ZDF.md`; open follow-ups are in
 `zdf/TODO.md` "Known limitations / follow-ups".
+
+## Publishing the cg-eaa plugin (cg-internal marketplace)
+
+The team skills reach other CarGurus developers as the internal plugin **`cg-eaa`** in the
+`cg-internal` marketplace (`cargurus-eng/cargurus-claude-plugins` on code.cargurus.com, path
+`plugins/ea/cg-eaa/`). Since the 2026-12-07 marketplace restriction (`strictKnownMarketplaces`),
+`cg-internal` is the only marketplace most developers can install from, so the self-hosted
+`.claude-plugin/marketplace.json` in this repo no longer works for anyone else. The root
+`.claude-plugin/plugin.json` (`cgeaa`) stays for local development (`claude --plugin-dir .`).
+
+- **CGEAA is the source of truth** (the same model as the Violet plugin): the marketplace copy is
+  generated and never edited by hand. Plugin-only files live in `marketplace/cg-eaa/`; the skills are
+  `skills/salesforce`, `skills/zuora` and `skills/netsuite` (the `SKILLS` list in
+  `scripts/publish-plugin.sh`).
+- **Publish only from `main`.** `scripts/publish-plugin.sh <marketplace-clone>` checks that `main`
+  matches `origin/main` and builds the copy with `git archive`, so uncommitted files are never
+  published. It writes the source commit into the copy's README. `--ref` exists for local testing
+  only.
+- **Release steps:** in CGEAA, bump `version` in `marketplace/cg-eaa/.claude-plugin/plugin.json` and
+  add a `marketplace/cg-eaa/CHANGELOG.md` entry with the skill change; merge to `main`; run the
+  script; in the marketplace clone, set the same `version` in the `cg-eaa` entry of
+  `.claude-plugin/marketplace.json`, run the validators from its README and open a PR that names
+  the CGEAA commit. CODEOWNER of `/plugins/ea/cg-eaa/` is @rpinto; a DevX Architecture member gives
+  the approving review (an author cannot approve their own PR).
+- **Oracle `netsuite-*` skills are not in `cg-eaa`.** They are third-party, so the marketplace only
+  accepts them through `external-plugins/` with an AppSec review (`APPROVAL.md`, pinned SHA). Plan:
+  vendor them as a separate external plugin at the pinned SHA in `skills/NETSUITE-SKILLS.md`, then
+  add it to `dependencies` in `marketplace/cg-eaa/.claude-plugin/plugin.json`, so installing `cg-eaa`
+  installs it too.
+- **Repository move (pending):** `marketplace/cg-eaa/` still points at `github.com/sabrown9994/CGEAA`
+  (`homepage` in `plugin.json`, two links in `README.md`). If the repo moves (proposed:
+  `github.com/cargurus-ea/CGEAA`), update those, `README-CGEAA.md`, `zdf/docs/TEAM-GUIDE.md` and
+  `ndf/TODO.md`, then republish.
+
+### In-flight work not yet in the marketplace copy
+
+The first publish (`cg-eaa` 1.0.0) is built from `main`. Work that changes the skills on other
+branches reaches the marketplace only after it merges to `main` and is republished with a version
+bump. As of 2026-12-15:
+
+- `zdf-cross-tenant-hardening` changes `skills/zuora/SKILL.md` (push re-fetch scope, not-found
+  handling, memo push-create, counterpart checks and other cross-tenant rules). After it merges:
+  bump `cg-eaa` to 1.1.0, add a changelog entry, publish and open a marketplace PR.
+- Check any other open branch with `git diff --stat main...<branch> -- skills/salesforce skills/zuora
+  skills/netsuite` before assuming the marketplace copy is current.
+- Merging such a branch may conflict with the `skills/netsuite/SKILL.md` wording change that came
+  with the first publish (the Oracle skills are described as optional, not bundled); keep that
+  wording.
 
 ## Salesforce bash conventions
 
