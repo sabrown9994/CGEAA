@@ -1,0 +1,29 @@
+{
+  "name": "cg-eaa",
+  "version": "1.0.0",
+  "description": "EA's cgeaa CLI for Salesforce, Zuora and NetSuite: deploy, validate, test and diff Salesforce metadata; sync Zuora billing objects between tenants (ZDF); deploy feature-scoped NetSuite SDF changes (NDF). Includes the team's SDLC guardrails. Needs the cgeaa CLI, installed separately with cgeaa-setup.",
+  "author": {
+    "name": "EA Engineering",
+    "email": "rpinto@cargurus.com"
+  },
+  "homepage": "https://github.com/sabrown9994/CGEAA",
+  "keywords": [
+    "function:deployment",
+    "function:productivity",
+    "role:all-devs",
+    "org:ea",
+    "tool:salesforce",
+    "tool:zuora",
+    "tool:netsuite",
+    "usecase:development",
+    "cgeaa",
+    "salesforce",
+    "zuora",
+    "netsuite",
+    "suitecloud",
+    "sdf",
+    "billing",
+    "zdf",
+    "ndf"
+  ]
+}

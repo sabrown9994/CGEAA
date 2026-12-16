@@ -1,22 +1,6 @@
 ---
 name: netsuite
-description: >-
-  Use for ANY NetSuite development or customization work in this repo — SuiteScript
-  (user event / suitelet / map-reduce / scheduled / restlet / client / portlet scripts,
-  SuiteFlow workflows), SDF custom objects (customscript, customrecord, customrole, saved
-  searches, custom fields/lists), and deploying those changes between NetSuite environments
-  via the CGEAA `cgeaa netsuite ...` CLI (the bundled NetSuite Development Framework, "NDF",
-  which wraps Oracle's SuiteCloud SDK). This is the entry point for NetSuite feature work:
-  switching environments, building a feature-scoped deploy, deploying with dependency
-  auto-resolution, and importing objects/files. It sits alongside the vendored Oracle
-  `netsuite-*` skills (SAFE guide, records reference, roles/permissions, SuiteScript
-  upgrade, OWASP, UIF SPA) — reach for those for SuiteScript/SDF authoring depth, and this
-  one for the CLI workflow. Trigger on: NetSuite, SuiteScript, SuiteCloud, SDF, `cgeaa
-  netsuite`, NDF, suitecloud, custom object/record/script, usereventscript/suitelet/
-  mapreduce/restlet, workflow (SuiteFlow), vendor bill approval, journal entry, Zip/Brex
-  bill-pay, deploy/import NetSuite objects, moving NetSuite customizations between
-  IntQA / StagingUAT / Production, or any work in the FinSys / FinTech repo's `NetSuite/`
-  SDF project folder (`src/FileCabinet/SuiteScripts`, `src/Objects`).
+description: "Use when doing any NetSuite development or customization with the CGEAA `cgeaa netsuite ...` CLI (the bundled NetSuite Development Framework, NDF, which wraps Oracle's SuiteCloud SDK): SuiteScripts (user event, suitelet, map/reduce, scheduled, restlet, client, portlet), SuiteFlow workflows and SDF objects (customscript, customrecord, customrole, saved searches, custom fields/lists). Entry point for NetSuite feature work: switching environments, building a feature-scoped deploy, deploying with dependency auto-resolution and importing objects/files. For SuiteScript/SDF authoring depth use Oracle's `netsuite-*` skills when installed. Trigger on NetSuite, SuiteScript, SuiteCloud, SDF, NDF, `cgeaa netsuite`, vendor bill approval, journal entries, Zip/Brex bill-pay, moving customizations between IntQA, StagingUAT and Production, or work in the FinSys/FinTech `NetSuite/` SDF folder (`src/FileCabinet/SuiteScripts`, `src/Objects`)."
 ---
 
 # Using NDF (`cgeaa netsuite`)
@@ -80,7 +64,8 @@ cgeaa netsuite pull file <path>             # import a File Cabinet file
 ## SuiteScript / SDF authoring depth
 
 For writing or reviewing the SuiteScript and SDF objects themselves (not the deploy workflow), use
-the companion Oracle skills bundled in this repo: `netsuite-sdf-safe-guide` (SDF best practices,
+Oracle's SuiteCloud development skills when they are installed (the CGEAA repo vendors them under
+`skills/netsuite-*`; they are not part of the `cg-eaa` marketplace plugin): `netsuite-sdf-safe-guide` (SDF best practices,
 Object XML for all script types, governance), `netsuite-suitescript-records-reference` (record/field
 IDs), `netsuite-sdf-roles-and-permissions` (customrole XML, permkey/permlevel),
 `netsuite-suitescript-upgrade` (1.0→2.1 migration), `netsuite-owasp-secure-coding`, and

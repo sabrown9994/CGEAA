@@ -1,19 +1,6 @@
 ---
 name: zuora
-description: >-
-  Use for ANY Zuora billing / subscription development work in this repo — accounts,
-  subscriptions, invoices, credit & debit memos, bill runs, products & rate plans/charges,
-  Zuora workflows (e.g. Delinquency, change-order), orders, data queries, and HTML billing
-  templates (invoice, credit-memo, AND debit-memo templates) — via the CGEAA `cgeaa zuora ...`
-  CLI (the bundled Zuora Development Framework, "ZDF"). Covers three use cases: (1) editing Zuora
-  config (workflows, HTML billing/invoice/credit-memo templates) locally; (2) promoting test data
-  across tenants (pull from one, push/upsert into a lower environment); (3) creating product
-  catalog objects from a ticket. Trigger on: Zuora, ZDF, `cgeaa zuora`, Zuora Billing / Revenue /
-  RevPro, billing, invoice or credit-memo HTML templates, credit/debit memo, subscription, rate
-  plan, product catalog, bill run, payment gateway / AutoPay, Zuora workflow, or moving/creating
-  any of these between Zuora tenants (IntQA / StagingUAT / Production), or any work in the
-  FinSys / FinTech repo's `Zuora/` folder. (For NetSuite-side work — SuiteScript, SDF, custom
-  objects — use the `netsuite` skill instead.)
+description: "Use when doing any Zuora billing or subscription development with the CGEAA `cgeaa zuora ...` CLI (the bundled Zuora Development Framework, ZDF): accounts, subscriptions, invoices, credit and debit memos, bill runs, products and rate plans/charges, orders, data queries, Zuora workflows (e.g. Delinquency, change-order) and invoice, credit-memo and debit-memo HTML templates. Covers editing Zuora config locally, promoting test data across tenants (pull from one, push/upsert into a lower one) and creating product catalog objects from a ticket. Trigger on Zuora, ZDF, `cgeaa zuora`, Zuora Billing/Revenue/RevPro, billing templates, memos, subscriptions, rate plans, product catalog, bill runs, payment gateway/AutoPay, moving records between IntQA, StagingUAT and Production, or work in the FinSys/FinTech `Zuora/` folder. For NetSuite work use the `netsuite` skill."
 ---
 
 # Using ZDF (`cgeaa zuora`)
