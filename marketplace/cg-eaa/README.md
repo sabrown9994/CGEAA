@@ -55,4 +55,4 @@ Zuora account A-123 from intQA" or "deploy my NetSuite feature to CG-intQA".
 Open changes against the CGEAA repository, not this directory. The skills are in `skills/` there,
 and this README, `plugin.json` and the changelog are in `marketplace/cg-eaa/`. After the change
 merges to CGEAA `main`, the maintainer republishes with `scripts/publish-plugin.sh` and opens a PR
-here. @rpinto is the CODEOWNER.
+here. The CODEOWNERS are @rpinto and DevX Architecture.
