@@ -50,6 +50,10 @@ cgeaa netsuite pull file <path>             # import a File Cabinet file
 4. Promote to production by **merging to `main`**, then deploying from `main` (not from a feature
    branch). From `main` the diff vs `main` is empty, so scope the merged feature explicitly and
    opt in: `cgeaa netsuite deploy --target CG-Production --base <pre-merge-SHA> --allow-production`.
+   **This step needs the user's explicit approval.** Feature work ends at step 3: never run a
+   production deploy, or add `--allow-production`, unless the user explicitly asks for this
+   production deploy. Show the exact command and the `--base` SHA first, and run it only after
+   they say go ahead.
 
 ## Safety
 
@@ -57,6 +61,10 @@ cgeaa netsuite pull file <path>             # import a File Cabinet file
   project's git branch is `main`; `deploy` to prod *additionally* requires the explicit
   `--allow-production` opt-in. The guard runs before any auth swap. Production deploys happen from
   `main` after a reviewed merge, with `--base <pre-merge-SHA>` to scope the merged feature.
+- **Explicit approval for production:** `--allow-production` is the CLI's opt-in, not the user's
+  approval. Never pass it, `switch` to a production environment, or deploy to production without
+  the user's explicit go-ahead for that specific deploy, even when the branch is `main` and the
+  merge was reviewed.
 - `--skip-tests` skips the SuiteCloud Jest hook (requires the project's `suitecloud.config.js` to gate
   on `NDF_SKIP_TESTS`); otherwise the hook runs on every deploy.
 - Always confirm the target with `cgeaa netsuite envs` before deploying.

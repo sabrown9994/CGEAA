@@ -135,8 +135,9 @@ The team skills reach other CarGurus developers as the internal plugin **`cg-eaa
   add a `marketplace/cg-eaa/CHANGELOG.md` entry with the skill change; merge to `main`; run the
   script; in the marketplace clone, set the same `version` in the `cg-eaa` entry of
   `.claude-plugin/marketplace.json`, run the validators from its README and open a PR that names
-  the CGEAA commit. CODEOWNER of `/plugins/ea/cg-eaa/` is @rpinto; a DevX Architecture member gives
-  the approving review (an author cannot approve their own PR).
+  the CGEAA commit. CODEOWNERS of `/plugins/ea/cg-eaa/` are @rpinto and
+  `@cargurus-eng/devx-architecture` (the marketplace requires a team owner on every plugin); a DevX
+  Architecture member gives the approving review (an author cannot approve their own PR).
 - **Oracle `netsuite-*` skills are not in `cg-eaa`.** They are third-party, so the marketplace only
   accepts them through `external-plugins/` with an AppSec review (`APPROVAL.md`, pinned SHA). Plan:
   vendor them as a separate external plugin at the pinned SHA in `skills/NETSUITE-SKILLS.md`, then
